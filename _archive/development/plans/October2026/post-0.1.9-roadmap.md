@@ -203,6 +203,23 @@ below, this section wins.
   Wave 1 research matrix plus fix.
   ✅ Done: `chromiumPortLive` (node:http GET `/json/version`, must carry
   `"Browser"`); dead recorded ports stay probeable.
+
+## Wave 2 candidates — found during Wave 1 live/MCP verification
+
+- **BiDi socket idle drop (headless Zen 1.24b/Firefox 159):** the MCP's live
+  session dropped during an idle gap of a few minutes while the browser
+  process and port stayed healthy — the socket-reset handled it honestly
+  (next tool call reports `CONNECTION_FAILED`, `browser.connect target`
+  reattaches), but long-running agent sessions need either a keepalive ping
+  from the health monitor or transparent re-attach. Root-cause first: watch
+  whether it reproduces on headed Firefox and on 158 vs 159.
+- Port-probe candidates get a `f-` id prefix before their family is known
+  (a Chromium port behind a probe candidate lists as `f-9222`); harmless for
+  targeting (endpoint/port also match) but the label is wrong.
+- `page.navigate` reaching a milestone returns before document commit is
+  visible to an immediate snapshot — a navigate result could wait for the
+  `browsingContext.domContentLoaded`/`load` event instead of trusting the
+  command response (agent UX: one fewer manual refresh snapshot).
 - `MapperSocket` export stays; a jsdoc note marks it test-only (Wave 0).
 
 ### 7. Release gates (0.2.0)
