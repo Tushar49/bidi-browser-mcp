@@ -45,15 +45,28 @@ WebSocket. Your logins, cookies, extensions, and containers stay intact.
 
 ## Tool surface
 
-Nine tools ship today (`core`): `ping` · `browser` · `tabs` · `page` ·
-`console` · `observe` · `context` · `spaces` · `cleanup`.
+Nine tools in `core`, plus `network` (visible with `BIDI_TOOLSET=network` or
+`devtools`): `ping` · `browser` · `tabs` · `page` · `interact` · `console` ·
+`observe` · `context` · `spaces` · `cleanup` · `script` · `network`.
 
-Next (0.2.0) — the automation loop:
-
-- `interact` — click, type, clear, press, select, check, upload, scroll
-- `page.navigate` with `wait: none | domContentLoaded | load`
-- `network` (opt-in, read-only): wait for request/response metadata
-- gated `script.evaluate`
+- `page` — snapshot (uid element map), readable text, and `navigate`
+  (`wait: none | domContentLoaded | load`; failures map to
+  `NAVIGATION_FAILED`).
+- `interact` — act on snapshot uids: `click` `type` `clear` `press` `check`
+  `select` `scroll` `upload`. Every action re-verifies the uid against the
+  live page first (`ELEMENT_NOT_FOUND` / `STALE_UID` when the page moved on);
+  clicks hit-test and refuse covered targets with `NOT_INTERACTABLE` (iframe
+  and shadow crossings get boundary-specific fix text); input state is always
+  released, and the snapshot cache is dropped after every dispatched action.
+  Read-write: `readOnlyHint: false`, `destructiveHint: true`.
+- `script` — `waitFor` (safe condition polling, 250 ms interval, 120 s cap)
+  and `evaluate` (credential-unsafe; **gated by `BIDI_ALLOW_SCRIPT_EVAL=1`** —
+  the tool stays visible and the refusal names the flag).
+- `network` — read-only waits for request/response metadata
+  (`until: request|response`, `method`, `urlPattern` filter; no bodies, no
+  interception). Requires **`BIDI_ENABLE_NETWORK=1`**; the first subscription
+  starts at session connect, so trigger-then-wait flows still match.
+  `readOnlyHint: true`.
 
 Later — state and environment:
 
@@ -141,6 +154,46 @@ through the mapper. Firefox-family features (`context`, `spaces`) refuse with
 a clear `UNSUPPORTED` error on non-Firefox sessions. Firefox endpoints are
 preferred when both browser families are running; set `BIDI_WS_URL` to force a
 specific browser.
+
+## Discovery and connect
+
+`browser.profiles` lists every browser the server can find — Firefox-family
+endpoints from profile discovery files, process command lines, and port probes;
+Chromium endpoints from `DevToolsActivePort` records and running processes. Each
+candidate carries:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable handle for `browser.connect` — `f-<port>` (Firefox/BiDi), `c-<port>` (Chromium/CDP), `x-<port>` (unidentified port) |
+| `endpoint` | The WebSocket the server would attach to |
+| `family` / `port` | `firefox` or `chromium`, plus the endpoint's port |
+| `reachable` | TCP: something is listening on the port |
+| `connectable` | Protocol verdict — a BiDi endpoint answered `session.status`; a Chromium DevTools endpoint is recorded and its port answers |
+| `reason` | Why the endpoint is **not** connectable (no listener, not BiDi, stale record) |
+| `live` | This candidate is the currently attached session |
+
+Probing stays read-only and side-effect-free: the BiDi check is a real
+`session.status` handshake, which never creates a session, so listing cannot
+take Firefox's single-session slot. Chromium is **never** WebSocket-probed by
+the listing — attaching may require approving the browser's debugging prompt,
+and that handshake blocks until granted; the connect attempt is where that
+error surfaces, with the approval step in its fix text.
+
+`browser.connect` takes any of: a candidate `id` (`c-9222`), a port (`9222`),
+an exact `ws://` endpoint, or a profile/user-data path (the redacted `~\…`
+form shown in the listing works). Omit the target for ordered auto-connect,
+which skips endpoints the listing already proved dead or non-BiDi.
+
+```json
+{
+  "candidates": [
+    { "id": "f-9223", "endpoint": "ws://127.0.0.1:9223/session", "source": "profiles-ini",
+      "browserFamily": "firefox", "port": 9223, "reachable": true, "connectable": true },
+    { "id": "c-9222", "endpoint": "ws://127.0.0.1:9222/devtools/browser/<id>", "source": "chromium-devtools-port",
+      "browserFamily": "chromium", "port": 9222, "reachable": true, "connectable": true }
+  ]
+}
+```
 
 ## Start Firefox with BiDi
 
@@ -297,6 +350,8 @@ allow flags are reserved for later waves.
 | `BIDI_TEMP_DIR` | `.temp` | Temp file directory — parsed and validated, but no temp files are written yet (reserved for later waves) |
 | `BIDI_ALLOW_EXTENSION_INSTALL` | `false` | Gate extension install |
 | `BIDI_ALLOW_BROWSER_CLOSE` | `false` | Gate `browser.close` |
+| `BIDI_ENABLE_NETWORK` | `false` | Opt-in for `network.wait` (read-only request/response metadata) |
+| `BIDI_ALLOW_SCRIPT_EVAL` | `false` | Opt-in for `script.evaluate` (reads credentials; `script.waitFor` needs no flag) |
 
 ## Safety limits
 

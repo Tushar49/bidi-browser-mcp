@@ -4,19 +4,30 @@ import {
   discoverBrowsers,
   endpointAllowed,
 } from '../connection/browser-discovery.js';
-import { EventPipeline } from '../connection/event-pipeline.js';
+import { EventPipeline, NETWORK_SUBSCRIBED_EVENTS } from '../connection/event-pipeline.js';
 import { ContextManager } from './context-manager.js';
 import { SnapshotCache } from '../snapshot/cache.js';
+import { resolveElement } from '../snapshot/element-resolver.js';
+import { verifyElementRef } from '../snapshot/uid-verify.js';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 import type {
   Config,
   ConnectionRuntimeLike,
   DiscoveryCandidate,
+  ElementInfo,
+  PageSnapshot,
   SessionManagerLike,
   SessionStatus,
 } from '../types.js';
 import { ActionableError, formatError } from '../utils/errors.js';
+import {
+  fingerprintHttpPort,
+  isFirefoxAgentFingerprint,
+  probeBiDiHandshake,
+} from '../connection/protocol-probe.js';
+import { connect as tcpConnect } from 'node:net';
 
 interface PersistedSession {
   sessionId: string;
@@ -25,6 +36,168 @@ interface PersistedSession {
 
 /** Disk record so a later process can end a session this one left behind. */
 const LAST_SESSION_FILE = 'last-bidi-session.json';
+
+/** Port from a ws endpoint path (`ws://127.0.0.1:9444/…` → '9444'). */
+function portOf(endpoint: string): string | undefined {
+  return /:(\d{2,5})\//.exec(endpoint)?.[1];
+}
+
+/**
+ * Family initial for a candidate id: `c` (Chromium/CDP), `f` (Firefox/BiDi),
+ * `x` (unidentified — a port that answers but speaks neither protocol).
+ */
+function familyInitial(candidate: DiscoveryCandidate): string {
+  if (candidate.browserFamily === 'chromium') {
+    return 'c';
+  }
+  if (candidate.browserFamily === 'firefox') {
+    return 'f';
+  }
+  return 'x';
+}
+
+/**
+ * Stable short handles for a discovery list: family initial + port
+ * (`f-9223`, `c-9222`); a repeated family/port pair gets a running index
+ * suffix. The agent passes this (or a port, or the full endpoint) to
+ * browser.connect's target.
+ */
+function assignIds(
+  candidates: readonly DiscoveryCandidate[]
+): readonly DiscoveryCandidate[] {
+  const used = new Map<string, number>();
+  return candidates.map((candidate, index) => {
+    const base = `${familyInitial(candidate)}-${portOf(candidate.endpoint) ?? index}`;
+    const seen = used.get(base) ?? 0;
+    used.set(base, seen + 1);
+    return { ...candidate, id: seen === 0 ? base : `${base}-${seen}` };
+  });
+}
+
+/**
+ * TCP reachability probe for the candidate listing — a connect attempt with
+ * a short cap, nothing else. Loopback connects answer in milliseconds; the
+ * cap only bounds dead ports and firewalled hosts.
+ */
+async function portReachable(endpoint: string, timeoutMs = 600): Promise<boolean> {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port <= 0) {
+    return false;
+  }
+  return new Promise((resolve) => {
+    const socket = tcpConnect({ host: url.hostname, port });
+    const done = (result: boolean): void => {
+      socket.destroy();
+      resolve(result);
+    };
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+    socket.setTimeout(timeoutMs, () => done(false));
+  });
+}
+
+/** Listing probe budget: loopback answers in milliseconds; this bounds hangs. */
+const PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * Enrich one discovery candidate for the listing: port, TCP reachability,
+ * and a connectability verdict.
+ *
+ * Chromium candidates are never WebSocket-probed: attaching to their browser
+ * endpoint may require the user to approve a new debugging client, and the
+ * handshake blocks until granted — a listing must not pop that dialog or
+ * hang on it. The DevToolsActivePort record plus TCP reachability is the
+ * verdict, and a port that now answers with Firefox's httpd.js fingerprint
+ * proves the record is stale (§6).
+ *
+ * BiDi-shaped candidates get a real `session.status` handshake — a TCP port
+ * being open proves nothing about the protocol, and `session.status` never
+ * creates a session, so probing cannot take Firefox's single-session slot.
+ */
+async function enrichCandidate(
+  candidate: DiscoveryCandidate
+): Promise<DiscoveryCandidate> {
+  const port = portOf(candidate.endpoint);
+  const portNumber = port === undefined ? undefined : Number(port);
+  const withPort = {
+    ...candidate,
+    ...(portNumber === undefined ? {} : { port: portNumber }),
+  };
+  const unreachable = `no listener on port ${port ?? candidate.endpoint}`;
+
+  if (candidate.browserFamily === 'chromium') {
+    const reachable = await portReachable(candidate.endpoint);
+    if (!reachable) {
+      return { ...withPort, reachable: false, connectable: false, reason: unreachable };
+    }
+    const fingerprint = await fingerprintHttpPort(portNumber ?? 0, PROBE_TIMEOUT_MS);
+    if (isFirefoxAgentFingerprint(fingerprint)) {
+      return {
+        ...withPort,
+        reachable: true,
+        connectable: false,
+        reason:
+          'port now serves a Firefox Remote Agent — the recorded DevToolsActivePort is stale',
+      };
+    }
+    return { ...withPort, reachable: true, connectable: true };
+  }
+
+  const reachable = await portReachable(candidate.endpoint);
+  if (!reachable) {
+    return { ...withPort, reachable: false, connectable: false, reason: unreachable };
+  }
+
+  const handshake = await probeBiDiHandshake(candidate.endpoint, PROBE_TIMEOUT_MS);
+  if (handshake.ok && handshake.ready !== false) {
+    // The handshake also proves the family for the speculative port-probe
+    // source: an endpoint that answers BiDi is a Firefox Remote Agent.
+    return {
+      ...withPort,
+      reachable: true,
+      connectable: true,
+      browserFamily: candidate.browserFamily ?? 'firefox',
+    };
+  }
+  return {
+    ...withPort,
+    reachable: true,
+    connectable: false,
+    reason:
+      handshake.ready === false
+        ? `BiDi endpoint reports it is not accepting sessions (${handshake.error ?? 'not ready'})`
+        : `port answers but not with WebDriver BiDi (${handshake.error ?? 'no BiDi reply'})`,
+  };
+}
+
+/** Expand a leading `~` — the redacted form of the home directory in tool
+ * output — so an agent can pass a listed profile path back to connect. */
+export function expandHomeTilde(path: string): string {
+  if (path === '~') {
+    return homedir();
+  }
+  if (path.startsWith('~/') || path.startsWith('~\\')) {
+    return join(homedir(), path.slice(2));
+  }
+  return path;
+}
+
+/** Path equality: case-insensitive on Windows, exact elsewhere. */
+function samePath(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (platform() !== 'win32') {
+    return false;
+  }
+  return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
+}
 
 /**
  * The mapper reports CDP-shaped capabilities: `browserName` is a product
@@ -76,6 +249,13 @@ export class SessionManager implements SessionManagerLike {
   #profile?: string;
   #connecting?: Promise<SessionStatus>;
   #runtime?: ConnectionRuntimeLike;
+  /**
+   * uid → element plans per context, indexed on every snapshot set. Interact
+   * consults these when the snapshot cache was invalidated by a previous
+   * dispatch: the plan is only a resolution hint, and live verification
+   * (§3) still guards every dispatch.
+   */
+  readonly #plans = new Map<string, Map<string, ElementInfo>>();
 
   /** Live-session services (events, contexts); undefined when disconnected. */
   get runtime(): ConnectionRuntimeLike | undefined {
@@ -85,6 +265,19 @@ export class SessionManager implements SessionManagerLike {
   constructor(options: SessionManagerOptions) {
     this.#config = options.config;
     this.#serverVersion = options.serverVersion;
+  }
+
+  /** The recorded plan for a uid, even after the snapshot cache was dropped. */
+  planFor(context: string, uid: string): ElementInfo | undefined {
+    return this.#plans.get(context)?.get(uid);
+  }
+
+  #indexPlans(snapshot: PageSnapshot): void {
+    const plans = new Map<string, ElementInfo>();
+    for (const element of snapshot.elements) {
+      plans.set(element.uid, element);
+    }
+    this.#plans.set(snapshot.context, plans);
   }
 
   async connect(): Promise<SessionStatus> {
@@ -160,14 +353,103 @@ export class SessionManager implements SessionManagerLike {
     return client.request(method, params);
   }
 
-  async profiles(): Promise<readonly DiscoveryCandidate[]> {
+  /**
+   * Enriched discovery: protocol classification, connectability verdicts,
+   * and stable ids — the single source both the listing and connect-target
+   * resolution use, so an id shown by profiles() always resolves.
+   */
+  async #discoverEnriched(): Promise<readonly DiscoveryCandidate[]> {
     const candidates = await discoverBrowsers(this.#config);
+    const enriched = await Promise.all(
+      candidates.map((candidate) => enrichCandidate(candidate))
+    );
+    return assignIds(enriched);
+  }
+
+  /**
+   * Auto-connect order, skipping endpoints the listing already proved dead
+   * or non-BiDi. When nothing survives the filter, fall back to the full
+   * list so the final error carries each attempt's real failure.
+   */
+  async #autoConnectCandidates(): Promise<readonly DiscoveryCandidate[]> {
+    const enriched = await this.#discoverEnriched();
+    const viable = enriched.filter((candidate) => candidate.connectable !== false);
+    return viable.length > 0 ? viable : enriched;
+  }
+
+  async profiles(): Promise<readonly DiscoveryCandidate[]> {
+    const enriched = await this.#discoverEnriched();
     const connectedEndpoint = this.#client?.url;
 
-    return candidates.map((candidate) => ({
+    return enriched.map((candidate) => ({
       ...candidate,
       ...(connectedEndpoint === candidate.endpoint ? { live: true } : {}),
     }));
+  }
+
+  /**
+   * Connect to a specific discovered browser: candidate id ('f-9444'), a
+   * port ('9444'), an exact endpoint, or a profile/user-data path (the
+   * redacted `~\…` form from profiles works). Undefined keeps the default
+   * ordered auto-connect. Switching ends the current session first — tabs
+   * stay open (the browser itself is never closed or restarted).
+   */
+  async connectTo(target?: string): Promise<SessionStatus> {
+    if (target === undefined || target.trim() === '') {
+      return this.connect();
+    }
+
+    const candidates = await this.#discoverEnriched();
+    if (candidates.length === 0) {
+      throw new ActionableError(
+        'DISCOVERY_FAILED',
+        'No reachable browser endpoint was found.',
+        { fix: 'Start Firefox or Zen with --remote-debugging-port, or set BIDI_WS_URL.' }
+      );
+    }
+
+    const needle = target.trim();
+    const chosen = this.#resolveTarget(candidates, needle);
+    if (chosen === undefined) {
+      throw new ActionableError(
+        'INVALID_ARGUMENT',
+        `No discovery candidate matches "${needle}".`,
+        {
+          fix: `Pick one of: ${candidates
+            .map((entry) => `${entry.id} (${entry.endpoint})`)
+            .join(', ')}.`,
+        }
+      );
+    }
+
+    if (this.#client?.url === chosen.endpoint) {
+      return this.status();
+    }
+    if (this.#client !== undefined) {
+      // Explicit switch: end the owned session (tabs stay open), then attach
+      // to the requested candidate through the same busy/recovery flow.
+      await this.disconnect();
+    }
+    return this.#connectOnce([chosen]);
+  }
+
+  /** Resolve a connect target string against the discovery list. */
+  #resolveTarget(
+    candidates: readonly DiscoveryCandidate[],
+    needle: string
+  ): DiscoveryCandidate | undefined {
+    const endpoint = needle.startsWith('ws://') ? needle : undefined;
+    const port = /^\d{2,5}$/.test(needle) ? needle : undefined;
+    const pathNeedle = expandHomeTilde(needle);
+    return (
+      candidates.find((entry) => entry.endpoint === endpoint) ??
+      candidates.find((entry) => port !== undefined && portOf(entry.endpoint) === port) ??
+      candidates.find((entry) => entry.id === needle) ??
+      candidates.find(
+        (entry) =>
+          entry.profilePath !== undefined && samePath(entry.profilePath, pathNeedle)
+      )
+    );
   }
 
   async version(): Promise<{ serverVersion: string; browserVersion?: string }> {
@@ -179,8 +461,31 @@ export class SessionManager implements SessionManagerLike {
     };
   }
 
-  async #connectOnce(): Promise<SessionStatus> {
-    const candidates = await discoverBrowsers(this.#config);
+  /**
+   * Re-resolve a snapshot uid in the live page before dispatching input
+   * commands (plan §3). Silent when the element still matches; otherwise the
+   * mapped actionable error (UID_NOT_FOUND / ELEMENT_NOT_FOUND / STALE_UID).
+   */
+  async verifyElement(snapshot: PageSnapshot, uid: string): Promise<void> {
+    await verifyElementRef(
+      (method, params) => this.request(method, params),
+      resolveElement(snapshot, uid),
+      snapshot.context,
+      uid
+    );
+  }
+
+  /**
+   * Verify a known element plan against the live page in the given context
+   * (interact's plan-cache fallback). Same verdicts as verifyElement (§3):
+   * the plan is only a resolution hint, verification is the safety.
+   */
+  async verifyElementPlan(element: ElementInfo, context: string, uid: string): Promise<void> {
+    await verifyElementRef((method, params) => this.request(method, params), element, context, uid);
+  }
+
+  async #connectOnce(only?: readonly DiscoveryCandidate[]): Promise<SessionStatus> {
+    const candidates = only ?? (await this.#autoConnectCandidates());
     if (candidates.length === 0) {
       throw new ActionableError(
         'DISCOVERY_FAILED',
@@ -277,13 +582,19 @@ export class SessionManager implements SessionManagerLike {
 
         const pipeline = new EventPipeline();
         const contexts = new ContextManager(client);
-        const snapshots = new SnapshotCache();
-        pipeline.registerSink((event) => {
+        const snapshots = new SnapshotCache((snapshot) => this.#indexPlans(snapshot));        pipeline.registerSink((event) => {
           contexts.handleEvent(event);
           snapshots.handleEvent(event);
         });
         try {
           await pipeline.attach(client);
+          if (this.#config.enableNetwork) {
+            // Network waits match traffic buffered since the subscription
+            // point, so subscribing at connect (not first wait) makes the
+            // common trigger-then-wait flow work. Failure here is fine — the
+            // tool re-subscribes and surfaces the error when actually used.
+            await pipeline.addSubscription(NETWORK_SUBSCRIBED_EVENTS).catch(() => undefined);
+          }
           await contexts.sync();
         } catch (error) {
           // The session exists but the session services failed: end it so it

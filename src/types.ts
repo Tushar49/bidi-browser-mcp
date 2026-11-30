@@ -21,6 +21,10 @@ export interface Config {
   readonly allowExtensionInstall: boolean;
   readonly allowBrowserClose: boolean;
   readonly allowRemote: boolean;
+  /** BIDI_ENABLE_NETWORK: the network wait tool is active. */
+  readonly enableNetwork: boolean;
+  /** BIDI_ALLOW_SCRIPT_EVAL: free-form script.evaluate is allowed. */
+  readonly allowScriptEval: boolean;
   readonly discoveryRoots: readonly string[];
   /** Chromium user-data dirs to look for a `DevToolsActivePort` file in. */
   readonly chromiumDataDirs: readonly string[];
@@ -80,6 +84,10 @@ export type ActionableErrorCode =
   | 'CONTEXT_NOT_FOUND'
   | 'TAB_NOT_FOUND'
   | 'UID_NOT_FOUND'
+  | 'FRAME_NOT_FOUND'
+  | 'ELEMENT_NOT_FOUND'
+  | 'NOT_INTERACTABLE'
+  | 'STALE_UID'
   | 'NAVIGATION_FAILED'
   | 'SCRIPT_ERROR'
   | 'UNSUPPORTED'
@@ -152,6 +160,23 @@ export type BrowserFamily = 'firefox' | 'chromium';
 export interface DiscoveryCandidate {
   readonly endpoint: string;
   readonly source: DiscoverySource;
+  /** Stable short handle for browser.connect target ('f-9223', 'c-9222'). */
+  readonly id?: string;
+  /** Port of the endpoint, when it carries one. */
+  readonly port?: number;
+  /** TCP probe of the endpoint port — listing only, not a handshake. */
+  readonly reachable?: boolean;
+  /**
+   * Protocol-level verdict: a BiDi endpoint answered `session.status`, or a
+   * Chromium DevTools endpoint is recorded and its port answers. Chromium is
+   * never WebSocket-probed by the listing — attaching may require the user to
+   * approve a new debugging client, and the handshake blocks until granted.
+   */
+  readonly connectable?: boolean;
+  /** Why the endpoint is not connectable; absent when it is. */
+  readonly reason?: string;
+  /** True when this candidate is the currently connected endpoint. */
+  readonly live?: boolean;
   readonly profilePath?: string;
   readonly processId?: number;
   readonly browserFamily?: BrowserFamily;
@@ -179,12 +204,29 @@ export interface SessionManagerLike {
   profiles(): Promise<readonly DiscoveryCandidate[]>;
   version(): Promise<{ serverVersion: string; browserVersion?: string }>;
   connect(): Promise<SessionStatus>;
+  /**
+   * Connect to a specific discovered browser: candidate id ('f-9444'), a
+   * port ('9444'), an exact endpoint, or a profile/user-data path. Undefined
+   * keeps the default ordered auto-connect. Switching ends the current
+   * session first (tabs stay open — the browser is never closed).
+   */
+  connectTo(target?: string): Promise<SessionStatus>;
   disconnect(): Promise<void>;
   /** Send a BiDi command on the live session. */
   request(
     method: string,
     params?: Record<string, unknown>
   ): Promise<Record<string, unknown>>;
+  /**
+   * Re-resolve a snapshot uid in the live page before dispatching input
+   * commands (plan §3). Silent on a match; otherwise throws
+   * UID_NOT_FOUND / ELEMENT_NOT_FOUND / STALE_UID.
+   */
+  verifyElement(snapshot: PageSnapshot, uid: string): Promise<void>;
+  /** The recorded uid→element plan, even after the snapshot cache dropped. */
+  planFor(context: string, uid: string): ElementInfo | undefined;
+  /** Verify one known element plan against the live page (§3 verdicts). */
+  verifyElementPlan(element: ElementInfo, context: string, uid: string): Promise<void>;
   /** Present while a session is live; undefined after disconnect. */
   readonly runtime?: ConnectionRuntimeLike;
 }
@@ -267,6 +309,13 @@ export interface EventPipelineLike {
   record(event: BiDiEvent): void;
   /** Return buffered events matching the filter; optionally drain them. */
   events(filter?: EventFilter): readonly EventRecord[];
+  /**
+   * Add an additive mid-session subscription (network gate). Idempotent:
+   * already-subscribed methods are skipped.
+   */
+  addSubscription(events: readonly string[]): Promise<void>;
+  /** Methods this pipeline currently subscribes to (base + additive). */
+  subscribedMethods(): readonly string[];
   /** Buffered console entries mapped from log.eventAdded frames. */
   consoleEntries(filter?: {
     level?: string;
@@ -303,6 +352,10 @@ export interface ElementInfo {
   readonly role: string;
   readonly name: string;
   readonly tag: string;
+  /**
+   * Size and position as [x, y, width, height] in document-space
+   * coordinates (rect + the frame's scroll offsets at traverse time).
+   */
   readonly bounds: readonly [number, number, number, number];
   /** CSS path within its document or shadow root. */
   readonly selector: string;

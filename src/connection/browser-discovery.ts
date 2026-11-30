@@ -5,6 +5,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { Config, DiscoveryCandidate, DiscoverySource } from '../types.js';
 import { ActionableError } from '../utils/errors.js';
+import {
+  fingerprintHttpPort,
+  isFirefoxAgentFingerprint,
+} from './protocol-probe.js';
 
 const execFileAsync = promisify(execFile);
 const DISCOVERY_FILE = 'WebDriverBiDiServer.json';
@@ -27,7 +31,24 @@ const CHROMIUM_FAMILY_PROCESSES = [
   'thorium',
   'yandex',
   'opera',
+  'google-chrome',
 ] as const;
+
+/**
+ * Match a process basename against the known families exactly: `brave`,
+ * `brave.exe`, or the macOS bundle executable `brave browser`. Substring
+ * matching would misclassify `frozen.exe`/`citizen.exe` (they contain `zen`)
+ * and helper processes like `zen portal`.
+ */
+export function matchesKnownProcess(name: string): string | undefined {
+  const base = name.trim().replace(/\.exe$/, '').toLowerCase();
+  const exact = KNOWN_PROCESSES.find((candidate) => base === candidate);
+  if (exact !== undefined) {
+    return exact;
+  }
+  const spaced = KNOWN_PROCESSES.find((candidate) => base === `${candidate} browser`);
+  return spaced;
+}
 
 const KNOWN_PROCESSES = [
   ...FIREFOX_FAMILY_PROCESSES,
@@ -296,10 +317,10 @@ interface ProcessInfo {
 async function processCommandLines(): Promise<readonly ProcessInfo[]> {
   try {
     if (platform() === 'win32') {
-      const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '${KNOWN_PROCESSES.join('|')}' } | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+      const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(${KNOWN_PROCESSES.map((name) => `${name}\\.exe`).join('|')})$' } | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
       const { stdout } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-Command', script],
+        ['-NoProfile', '-NonInteractive', '-Command', script],
         { timeout: 5_000, maxBuffer: 10 * 1024 * 1024 }
       );
 
@@ -313,11 +334,18 @@ async function processCommandLines(): Promise<readonly ProcessInfo[]> {
           (item) =>
             typeof item.CommandLine === 'string' && typeof item.Name === 'string'
         )
-        .map((item) => ({
-          processId: typeof item.ProcessId === 'number' ? item.ProcessId : 0,
-          name: item.Name as string,
-          commandLine: item.CommandLine as string,
-        }));
+        .flatMap((item) => {
+          const family = matchesKnownProcess(item.Name as string);
+          return family === undefined
+            ? []
+            : [
+                {
+                  processId: typeof item.ProcessId === 'number' ? item.ProcessId : 0,
+                  name: family,
+                  commandLine: item.CommandLine as string,
+                },
+              ];
+        });
     }
 
     const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,command='], {
@@ -331,9 +359,12 @@ async function processCommandLines(): Promise<readonly ProcessInfo[]> {
       .filter((match): match is RegExpExecArray => match !== null)
       .flatMap((match) => {
         const commandLine = match[2];
-        const name = KNOWN_PROCESSES.find((candidate) =>
-          commandLine.toLowerCase().includes(candidate)
-        );
+        // Match the executable's basename, not the whole command line:
+        // substring matching would pull in tools that merely mention a
+        // browser name, and frozen.exe/citizen.exe on Windows.
+        const argv0 = commandLine.split(/\s+/)[0] ?? '';
+        const basename = argv0.slice(argv0.lastIndexOf('/') + 1);
+        const name = matchesKnownProcess(basename);
         return name === undefined
           ? []
           : [{ processId: Number(match[1]), name, commandLine }];
@@ -393,6 +424,9 @@ async function processCandidates(): Promise<{
       endpoint: `ws://127.0.0.1:${port}/session`,
       source: 'process-cmdline',
       processId: item.processId,
+      // Chromium processes were handled above, so everything here is a
+      // Firefox-family binary serving the WebDriver BiDi Remote Agent.
+      browserFamily: 'firefox',
     });
   }
 
@@ -410,6 +444,26 @@ function portCandidates(
     endpoint: `ws://127.0.0.1:${port}/session`,
     source: 'port-probe' as DiscoverySource,
   }));
+}
+
+/**
+ * Cheap CDP liveness confirm: a `DevToolsActivePort`-recorded port is only
+ * excluded from BiDi port probes while a Chromium actually answers there.
+ * A dead profile's recorded port must not shadow a Firefox listening on the
+ * same port (0.2.0 leftover §6).
+ *
+ * Modern Chromium removed the `/json` HTTP endpoints (Brave 153 answers 404
+ * on every path), so liveness is "the port answers HTTP and is NOT Firefox's
+ * Remote Agent": Firefox's httpd.js index page is the fingerprint that keeps
+ * a live Firefox on a recorded port probeable. Plain node:http — undici's
+ * fetch has proven flaky to loopback servers inside worker threads.
+ */
+export async function chromiumPortLive(port: number, timeoutMs = 1500): Promise<boolean> {
+  const fingerprint = await fingerprintHttpPort(port, timeoutMs);
+  if (!fingerprint.answered) {
+    return false;
+  }
+  return !isFirefoxAgentFingerprint(fingerprint);
 }
 
 /**
@@ -449,10 +503,11 @@ export async function discoverBrowsers(config: Config): Promise<
       endpoint: config.wsUrl,
       source: 'env',
       // A DevTools browser WebSocket URL means Chromium: it speaks CDP, so
-      // the session layer must start the in-process mapper.
+      // the session layer must start the in-process mapper. Any other env
+      // URL is a BiDi endpoint the operator named explicitly.
       ...(/\/devtools\/browser\//.test(config.wsUrl)
         ? { browserFamily: 'chromium' as const }
-        : {}),
+        : { browserFamily: 'firefox' as const }),
     });
     return candidates;
   }
@@ -462,6 +517,7 @@ export async function discoverBrowsers(config: Config): Promise<
     if (url !== undefined) {
       addEndpoint(url, 'profile-file', {
         profilePath: resolve(config.profileDir),
+        browserFamily: 'firefox',
       });
     }
   }
@@ -470,7 +526,10 @@ export async function discoverBrowsers(config: Config): Promise<
     for (const dir of [...profileDirsFromIni(root), ...profileDirsFromRoot(root), root]) {
       const url = discoveryUrlFor(dir);
       if (url !== undefined) {
-        addEndpoint(url, 'profiles-ini', { profilePath: dir });
+        addEndpoint(url, 'profiles-ini', {
+          profilePath: dir,
+          browserFamily: 'firefox',
+        });
       }
     }
   }
@@ -497,7 +556,16 @@ export async function discoverBrowsers(config: Config): Promise<
     chromiumPorts.add(port);
   }
 
-  for (const candidate of portCandidates(config, chromiumPorts)) {
+  // Only live Chromium ports suppress BiDi probes; a dead profile's recorded
+  // port must not shadow a Firefox that listens there (§6).
+  const liveChromiumPorts = new Set<number>();
+  for (const port of chromiumPorts) {
+    if (await chromiumPortLive(port)) {
+      liveChromiumPorts.add(port);
+    }
+  }
+
+  for (const candidate of portCandidates(config, liveChromiumPorts)) {
     addEndpoint(candidate.endpoint, candidate.source, candidate);
   }
 

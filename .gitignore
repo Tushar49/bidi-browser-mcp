@@ -1,29 +1,29 @@
-# ══════════════════════════════════════════════════════════════
-# BiDi Browser MCP — .gitignore (MAIN branch)
+# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
+# BiDi Browser MCP ΓÇö .gitignore (MAIN branch)
 # Branch policy: main is public. Dev-only material (_archive/,
-# .research/, .githooks/) lives on the dev branch only — never add it
+# .research/, .githooks/) lives on the dev branch only ΓÇö never add it
 # here. The promote workflow deletes those paths at merge time; these
-# rules are the backstop. See root AGENTS.md → "Branch policy".
-# (Dev branch uses the same filename with different content —
+# rules are the backstop. See root AGENTS.md ΓåÆ "Branch policy".
+# (Dev branch uses the same filename with different content ΓÇö
 #  no _archive/.research/.githooks rules there, plus policy pointer.)
-# ══════════════════════════════════════════════════════════════
+# ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
 
-# ── Branch-policy guards (MAIN ONLY — dev branch tracks these) ──
+# ΓöÇΓöÇ Branch-policy guards (MAIN ONLY ΓÇö dev branch tracks these) ΓöÇΓöÇ
 _archive/
 .research/
 .githooks/
 
-# ── Dependencies (never commit) ──
+# ΓöÇΓöÇ Dependencies (never commit) ΓöÇΓöÇ
 node_modules/
 **/node_modules/
 
-# ── Build output (never commit; releases ship dist/ via CI) ──
+# ΓöÇΓöÇ Build output (never commit; releases ship dist/ via CI) ΓöÇΓöÇ
 dist/
 **/dist/
 **/build/
 **/coverage/
 
-# ── Temp / scratch ──
+# ΓöÇΓöÇ Temp / scratch ΓöÇΓöÇ
 temp/
 tmp/
 .temp/
@@ -35,15 +35,15 @@ tmp/
 *.swp
 *.swo
 
-# ── Prompts / planning docs (local-only) ──
+# ΓöÇΓöÇ Prompts / planning docs (local-only) ΓöÇΓöÇ
 .prompts/
 
-# ── Audit/summary files (never commit) ──
+# ΓöÇΓöÇ Audit/summary files (never commit) ΓöÇΓöÇ
 PHASE_*
 *_AUDIT*
 *_SUMMARY*
 
-# ── Test / debug output ──
+# ΓöÇΓöÇ Test / debug output ΓöÇΓöÇ
 *.log
 npm-debug.log*
 pnpm-debug.log*
@@ -51,17 +51,17 @@ pnpm-debug.log*
 **/__pycache__/
 **/.venv/
 
-# ── Local secrets (never commit) ──
+# ΓöÇΓöÇ Local secrets (never commit) ΓöÇΓöÇ
 .env
 .env.local
 .env.*.local
 
-# ── OS files ──
+# ΓöÇΓöÇ OS files ΓöÇΓöÇ
 Thumbs.db
 .DS_Store
 desktop.ini
 
-# ── Local agent/tool state (never commit) ──
+# ΓöÇΓöÇ Local agent/tool state (never commit) ΓöÇΓöÇ
 # Patterns mirror the hardened userscripts repo convention
 .omo/
 **/.omo/
@@ -83,7 +83,7 @@ desktop.ini
 **/.muse/
 **/opencode.log
 
-# ── Local editor / IDE state (never commit) ──
+# ΓöÇΓöÇ Local editor / IDE state (never commit) ΓöÇΓöÇ
 .vscode/
 **/.vscode/
 **/.idea/
