@@ -10,6 +10,7 @@ import { SnapshotCache } from '../snapshot/cache.js';
 import { resolveElement } from '../snapshot/element-resolver.js';
 import { verifyElementRef } from '../snapshot/uid-verify.js';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 import type {
   Config,
@@ -21,6 +22,11 @@ import type {
   SessionStatus,
 } from '../types.js';
 import { ActionableError, formatError } from '../utils/errors.js';
+import {
+  fingerprintHttpPort,
+  isFirefoxAgentFingerprint,
+  probeBiDiHandshake,
+} from '../connection/protocol-probe.js';
 import { connect as tcpConnect } from 'node:net';
 
 interface PersistedSession {
@@ -37,14 +43,35 @@ function portOf(endpoint: string): string | undefined {
 }
 
 /**
- * Stable short handle for a discovery candidate: family initial + port
- * (`f-9223`, `c-9222`); collisions get an index suffix. The agent passes
- * this (or a port, or the full endpoint) to browser.connect's target.
+ * Family initial for a candidate id: `c` (Chromium/CDP), `f` (Firefox/BiDi),
+ * `x` (unidentified — a port that answers but speaks neither protocol).
  */
-function candidateId(candidate: DiscoveryCandidate, index: number): string {
-  const initial = candidate.browserFamily === 'chromium' ? 'c' : 'f';
-  const port = portOf(candidate.endpoint) ?? String(index);
-  return `${initial}-${port}`;
+function familyInitial(candidate: DiscoveryCandidate): string {
+  if (candidate.browserFamily === 'chromium') {
+    return 'c';
+  }
+  if (candidate.browserFamily === 'firefox') {
+    return 'f';
+  }
+  return 'x';
+}
+
+/**
+ * Stable short handles for a discovery list: family initial + port
+ * (`f-9223`, `c-9222`); a repeated family/port pair gets a running index
+ * suffix. The agent passes this (or a port, or the full endpoint) to
+ * browser.connect's target.
+ */
+function assignIds(
+  candidates: readonly DiscoveryCandidate[]
+): readonly DiscoveryCandidate[] {
+  const used = new Map<string, number>();
+  return candidates.map((candidate, index) => {
+    const base = `${familyInitial(candidate)}-${portOf(candidate.endpoint) ?? index}`;
+    const seen = used.get(base) ?? 0;
+    used.set(base, seen + 1);
+    return { ...candidate, id: seen === 0 ? base : `${base}-${seen}` };
+  });
 }
 
 /**
@@ -52,12 +79,19 @@ function candidateId(candidate: DiscoveryCandidate, index: number): string {
  * a short cap, nothing else. Loopback connects answer in milliseconds; the
  * cap only bounds dead ports and firewalled hosts.
  */
-async function portReachable(port: string | undefined, timeoutMs = 600): Promise<boolean> {
-  if (port === undefined) {
+async function portReachable(endpoint: string, timeoutMs = 600): Promise<boolean> {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port <= 0) {
     return false;
   }
   return new Promise((resolve) => {
-    const socket = tcpConnect({ host: '127.0.0.1', port: Number(port) });
+    const socket = tcpConnect({ host: url.hostname, port });
     const done = (result: boolean): void => {
       socket.destroy();
       resolve(result);
@@ -66,6 +100,103 @@ async function portReachable(port: string | undefined, timeoutMs = 600): Promise
     socket.once('error', () => done(false));
     socket.setTimeout(timeoutMs, () => done(false));
   });
+}
+
+/** Listing probe budget: loopback answers in milliseconds; this bounds hangs. */
+const PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * Enrich one discovery candidate for the listing: port, TCP reachability,
+ * and a connectability verdict.
+ *
+ * Chromium candidates are never WebSocket-probed: attaching to their browser
+ * endpoint may require the user to approve a new debugging client, and the
+ * handshake blocks until granted — a listing must not pop that dialog or
+ * hang on it. The DevToolsActivePort record plus TCP reachability is the
+ * verdict, and a port that now answers with Firefox's httpd.js fingerprint
+ * proves the record is stale (§6).
+ *
+ * BiDi-shaped candidates get a real `session.status` handshake — a TCP port
+ * being open proves nothing about the protocol, and `session.status` never
+ * creates a session, so probing cannot take Firefox's single-session slot.
+ */
+async function enrichCandidate(
+  candidate: DiscoveryCandidate
+): Promise<DiscoveryCandidate> {
+  const port = portOf(candidate.endpoint);
+  const portNumber = port === undefined ? undefined : Number(port);
+  const withPort = {
+    ...candidate,
+    ...(portNumber === undefined ? {} : { port: portNumber }),
+  };
+  const unreachable = `no listener on port ${port ?? candidate.endpoint}`;
+
+  if (candidate.browserFamily === 'chromium') {
+    const reachable = await portReachable(candidate.endpoint);
+    if (!reachable) {
+      return { ...withPort, reachable: false, connectable: false, reason: unreachable };
+    }
+    const fingerprint = await fingerprintHttpPort(portNumber ?? 0, PROBE_TIMEOUT_MS);
+    if (isFirefoxAgentFingerprint(fingerprint)) {
+      return {
+        ...withPort,
+        reachable: true,
+        connectable: false,
+        reason:
+          'port now serves a Firefox Remote Agent — the recorded DevToolsActivePort is stale',
+      };
+    }
+    return { ...withPort, reachable: true, connectable: true };
+  }
+
+  const reachable = await portReachable(candidate.endpoint);
+  if (!reachable) {
+    return { ...withPort, reachable: false, connectable: false, reason: unreachable };
+  }
+
+  const handshake = await probeBiDiHandshake(candidate.endpoint, PROBE_TIMEOUT_MS);
+  if (handshake.ok && handshake.ready !== false) {
+    // The handshake also proves the family for the speculative port-probe
+    // source: an endpoint that answers BiDi is a Firefox Remote Agent.
+    return {
+      ...withPort,
+      reachable: true,
+      connectable: true,
+      browserFamily: candidate.browserFamily ?? 'firefox',
+    };
+  }
+  return {
+    ...withPort,
+    reachable: true,
+    connectable: false,
+    reason:
+      handshake.ready === false
+        ? `BiDi endpoint reports it is not accepting sessions (${handshake.error ?? 'not ready'})`
+        : `port answers but not with WebDriver BiDi (${handshake.error ?? 'no BiDi reply'})`,
+  };
+}
+
+/** Expand a leading `~` — the redacted form of the home directory in tool
+ * output — so an agent can pass a listed profile path back to connect. */
+export function expandHomeTilde(path: string): string {
+  if (path === '~') {
+    return homedir();
+  }
+  if (path.startsWith('~/') || path.startsWith('~\\')) {
+    return join(homedir(), path.slice(2));
+  }
+  return path;
+}
+
+/** Path equality: case-insensitive on Windows, exact elsewhere. */
+function samePath(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (platform() !== 'win32') {
+    return false;
+  }
+  return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
 }
 
 /**
@@ -222,39 +353,53 @@ export class SessionManager implements SessionManagerLike {
     return client.request(method, params);
   }
 
-  async profiles(): Promise<readonly DiscoveryCandidate[]> {
+  /**
+   * Enriched discovery: protocol classification, connectability verdicts,
+   * and stable ids — the single source both the listing and connect-target
+   * resolution use, so an id shown by profiles() always resolves.
+   */
+  async #discoverEnriched(): Promise<readonly DiscoveryCandidate[]> {
     const candidates = await discoverBrowsers(this.#config);
+    const enriched = await Promise.all(
+      candidates.map((candidate) => enrichCandidate(candidate))
+    );
+    return assignIds(enriched);
+  }
+
+  /**
+   * Auto-connect order, skipping endpoints the listing already proved dead
+   * or non-BiDi. When nothing survives the filter, fall back to the full
+   * list so the final error carries each attempt's real failure.
+   */
+  async #autoConnectCandidates(): Promise<readonly DiscoveryCandidate[]> {
+    const enriched = await this.#discoverEnriched();
+    const viable = enriched.filter((candidate) => candidate.connectable !== false);
+    return viable.length > 0 ? viable : enriched;
+  }
+
+  async profiles(): Promise<readonly DiscoveryCandidate[]> {
+    const enriched = await this.#discoverEnriched();
     const connectedEndpoint = this.#client?.url;
 
-    const withIds = candidates.map((candidate, index) => ({
+    return enriched.map((candidate) => ({
       ...candidate,
-      id: candidateId(candidate, index),
+      ...(connectedEndpoint === candidate.endpoint ? { live: true } : {}),
     }));
-
-    // Reachability is a listing aid (TCP probe of the endpoint port), not a
-    // session handshake: Firefox serves one session, so busy-ness is only
-    // known at connect time.
-    return Promise.all(
-      withIds.map(async (candidate) => ({
-        ...candidate,
-        reachable: await portReachable(portOf(candidate.endpoint)),
-        ...(connectedEndpoint === candidate.endpoint ? { live: true } : {}),
-      }))
-    );
   }
 
   /**
    * Connect to a specific discovered browser: candidate id ('f-9444'), a
-   * port ('9444'), or an exact endpoint. Undefined keeps the default ordered
-   * auto-connect. Switching ends the current session first — tabs stay open
-   * (the browser itself is never closed or restarted).
+   * port ('9444'), an exact endpoint, or a profile/user-data path (the
+   * redacted `~\…` form from profiles works). Undefined keeps the default
+   * ordered auto-connect. Switching ends the current session first — tabs
+   * stay open (the browser itself is never closed or restarted).
    */
   async connectTo(target?: string): Promise<SessionStatus> {
     if (target === undefined || target.trim() === '') {
       return this.connect();
     }
 
-    const candidates = await discoverBrowsers(this.#config);
+    const candidates = await this.#discoverEnriched();
     if (candidates.length === 0) {
       throw new ActionableError(
         'DISCOVERY_FAILED',
@@ -271,7 +416,7 @@ export class SessionManager implements SessionManagerLike {
         `No discovery candidate matches "${needle}".`,
         {
           fix: `Pick one of: ${candidates
-            .map((entry, index) => `${candidateId(entry, index)} (${entry.endpoint})`)
+            .map((entry) => `${entry.id} (${entry.endpoint})`)
             .join(', ')}.`,
         }
       );
@@ -295,10 +440,15 @@ export class SessionManager implements SessionManagerLike {
   ): DiscoveryCandidate | undefined {
     const endpoint = needle.startsWith('ws://') ? needle : undefined;
     const port = /^\d{2,5}$/.test(needle) ? needle : undefined;
+    const pathNeedle = expandHomeTilde(needle);
     return (
       candidates.find((entry) => entry.endpoint === endpoint) ??
       candidates.find((entry) => port !== undefined && portOf(entry.endpoint) === port) ??
-      candidates.find((entry, index) => candidateId(entry, index) === needle)
+      candidates.find((entry) => entry.id === needle) ??
+      candidates.find(
+        (entry) =>
+          entry.profilePath !== undefined && samePath(entry.profilePath, pathNeedle)
+      )
     );
   }
 
@@ -335,7 +485,7 @@ export class SessionManager implements SessionManagerLike {
   }
 
   async #connectOnce(only?: readonly DiscoveryCandidate[]): Promise<SessionStatus> {
-    const candidates = only ?? (await discoverBrowsers(this.#config));
+    const candidates = only ?? (await this.#autoConnectCandidates());
     if (candidates.length === 0) {
       throw new ActionableError(
         'DISCOVERY_FAILED',

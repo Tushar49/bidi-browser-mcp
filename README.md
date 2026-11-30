@@ -155,6 +155,46 @@ a clear `UNSUPPORTED` error on non-Firefox sessions. Firefox endpoints are
 preferred when both browser families are running; set `BIDI_WS_URL` to force a
 specific browser.
 
+## Discovery and connect
+
+`browser.profiles` lists every browser the server can find — Firefox-family
+endpoints from profile discovery files, process command lines, and port probes;
+Chromium endpoints from `DevToolsActivePort` records and running processes. Each
+candidate carries:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable handle for `browser.connect` — `f-<port>` (Firefox/BiDi), `c-<port>` (Chromium/CDP), `x-<port>` (unidentified port) |
+| `endpoint` | The WebSocket the server would attach to |
+| `family` / `port` | `firefox` or `chromium`, plus the endpoint's port |
+| `reachable` | TCP: something is listening on the port |
+| `connectable` | Protocol verdict — a BiDi endpoint answered `session.status`; a Chromium DevTools endpoint is recorded and its port answers |
+| `reason` | Why the endpoint is **not** connectable (no listener, not BiDi, stale record) |
+| `live` | This candidate is the currently attached session |
+
+Probing stays read-only and side-effect-free: the BiDi check is a real
+`session.status` handshake, which never creates a session, so listing cannot
+take Firefox's single-session slot. Chromium is **never** WebSocket-probed by
+the listing — attaching may require approving the browser's debugging prompt,
+and that handshake blocks until granted; the connect attempt is where that
+error surfaces, with the approval step in its fix text.
+
+`browser.connect` takes any of: a candidate `id` (`c-9222`), a port (`9222`),
+an exact `ws://` endpoint, or a profile/user-data path (the redacted `~\…`
+form shown in the listing works). Omit the target for ordered auto-connect,
+which skips endpoints the listing already proved dead or non-BiDi.
+
+```json
+{
+  "candidates": [
+    { "id": "f-9223", "endpoint": "ws://127.0.0.1:9223/session", "source": "profiles-ini",
+      "browserFamily": "firefox", "port": 9223, "reachable": true, "connectable": true },
+    { "id": "c-9222", "endpoint": "ws://127.0.0.1:9222/devtools/browser/<id>", "source": "chromium-devtools-port",
+      "browserFamily": "chromium", "port": 9222, "reachable": true, "connectable": true }
+  ]
+}
+```
+
 ## Start Firefox with BiDi
 
 ```powershell

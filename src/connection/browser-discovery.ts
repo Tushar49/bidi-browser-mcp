@@ -2,10 +2,13 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
-import { request as httpRequest } from 'node:http';
 import { promisify } from 'node:util';
 import type { Config, DiscoveryCandidate, DiscoverySource } from '../types.js';
 import { ActionableError } from '../utils/errors.js';
+import {
+  fingerprintHttpPort,
+  isFirefoxAgentFingerprint,
+} from './protocol-probe.js';
 
 const execFileAsync = promisify(execFile);
 const DISCOVERY_FILE = 'WebDriverBiDiServer.json';
@@ -421,6 +424,9 @@ async function processCandidates(): Promise<{
       endpoint: `ws://127.0.0.1:${port}/session`,
       source: 'process-cmdline',
       processId: item.processId,
+      // Chromium processes were handled above, so everything here is a
+      // Firefox-family binary serving the WebDriver BiDi Remote Agent.
+      browserFamily: 'firefox',
     });
   }
 
@@ -444,37 +450,20 @@ function portCandidates(
  * Cheap CDP liveness confirm: a `DevToolsActivePort`-recorded port is only
  * excluded from BiDi port probes while a Chromium actually answers there.
  * A dead profile's recorded port must not shadow a Firefox listening on the
- * same port (0.2.0 leftover §6). Plain node:http — undici's fetch has
- * proven flaky to loopback servers inside worker threads.
+ * same port (0.2.0 leftover §6).
+ *
+ * Modern Chromium removed the `/json` HTTP endpoints (Brave 153 answers 404
+ * on every path), so liveness is "the port answers HTTP and is NOT Firefox's
+ * Remote Agent": Firefox's httpd.js index page is the fingerprint that keeps
+ * a live Firefox on a recorded port probeable. Plain node:http — undici's
+ * fetch has proven flaky to loopback servers inside worker threads.
  */
 export async function chromiumPortLive(port: number, timeoutMs = 1500): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (live: boolean): void => {
-      if (!settled) {
-        settled = true;
-        request.destroy();
-        resolve(live);
-      }
-    };
-    const request = httpRequest(
-      { host: '127.0.0.1', port, path: '/json/version', method: 'GET', timeout: timeoutMs },
-      (response) => {
-        const chunks: Buffer[] = [];
-        response.on('data', (chunk: Buffer) => chunks.push(chunk));
-        response.on('end', () => {
-          // The version payload always carries "Browser"; a random HTTP
-          // server on the same port must not suppress the probe.
-          const body = Buffer.concat(chunks).toString('utf8').slice(0, 4096);
-          finish(response.statusCode === 200 && body.includes('"Browser"'));
-        });
-        response.on('error', () => finish(false));
-      }
-    );
-    request.on('timeout', () => finish(false));
-    request.on('error', () => finish(false));
-    request.end();
-  });
+  const fingerprint = await fingerprintHttpPort(port, timeoutMs);
+  if (!fingerprint.answered) {
+    return false;
+  }
+  return !isFirefoxAgentFingerprint(fingerprint);
 }
 
 /**
@@ -514,10 +503,11 @@ export async function discoverBrowsers(config: Config): Promise<
       endpoint: config.wsUrl,
       source: 'env',
       // A DevTools browser WebSocket URL means Chromium: it speaks CDP, so
-      // the session layer must start the in-process mapper.
+      // the session layer must start the in-process mapper. Any other env
+      // URL is a BiDi endpoint the operator named explicitly.
       ...(/\/devtools\/browser\//.test(config.wsUrl)
         ? { browserFamily: 'chromium' as const }
-        : {}),
+        : { browserFamily: 'firefox' as const }),
     });
     return candidates;
   }
@@ -527,6 +517,7 @@ export async function discoverBrowsers(config: Config): Promise<
     if (url !== undefined) {
       addEndpoint(url, 'profile-file', {
         profilePath: resolve(config.profileDir),
+        browserFamily: 'firefox',
       });
     }
   }
@@ -535,7 +526,10 @@ export async function discoverBrowsers(config: Config): Promise<
     for (const dir of [...profileDirsFromIni(root), ...profileDirsFromRoot(root), root]) {
       const url = discoveryUrlFor(dir);
       if (url !== undefined) {
-        addEndpoint(url, 'profiles-ini', { profilePath: dir });
+        addEndpoint(url, 'profiles-ini', {
+          profilePath: dir,
+          browserFamily: 'firefox',
+        });
       }
     }
   }

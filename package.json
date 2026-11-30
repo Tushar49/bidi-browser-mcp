@@ -1,6 +1,6 @@
 {
   "name": "bidi-browser-mcp",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "WebDriver BiDi browser MCP server — control your real Firefox (native BiDi) or Chromium browser (in-process mapper) over the W3C standard protocol",
   "mcpName": "io.github.tushar49/bidi-browser-mcp",
   "type": "module",

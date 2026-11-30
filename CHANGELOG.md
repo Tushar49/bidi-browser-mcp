@@ -2,7 +2,7 @@
 
 All notable changes to BiDi Browser MCP Server will be documented in this file.
 
-## [Unreleased] — 0.2.0 work in progress
+## [0.2.0] - 2026-11-30
 
 ### Added
 - **`interact` tool** — act on snapshot uids: click, type, clear, press,
@@ -36,6 +36,32 @@ All notable changes to BiDi Browser MCP Server will be documented in this file.
   profile's recorded port can no longer shadow a Firefox listening there.
 - MapperSocket startup-buffer overflow (500-message cap unchanged) is counted
   and warned once instead of dropping silently.
+
+### Changed — discovery/connect parity with cdp-browser-mcp
+- **`browser.profiles` reports connectability, not just TCP reachability.**
+  Every Firefox-family candidate gets a real `session.status` handshake
+  (read-only: it never creates a session, so listing cannot take Firefox's
+  single-session slot); a Chromium candidate is verified from its recorded
+  DevTools endpoint plus a live port. Each candidate now carries `id`,
+  `browserFamily`, `port`, `reachable`, `connectable`, and a `reason` when it
+  is not connectable (`no listener on port …`, `port answers but not with
+  WebDriver BiDi …`, `port now serves a Firefox Remote Agent — the recorded
+  DevToolsActivePort is stale`).
+- **Candidate ids carry the true family.** `f-`/`c-` are assigned after
+  classification, so a Chromium port can no longer surface as a bogus `f-9222`
+  Firefox candidate — modern Chromium (Brave 153+) removed the `/json` HTTP
+  endpoints the old liveness check relied on; the Firefox `httpd.js`
+  fingerprint is now the discriminator, and unidentified ports get `x-`.
+- **`browser.connect` targets accept profile paths** (cdp parity): a
+  candidate id, a port, an exact `ws://` endpoint, or a profile/user-data
+  path — the redacted `~\…` form shown in the listing resolves back to the
+  home directory.
+- **Auto-connect skips endpoints the listing proved dead or non-BiDi**;
+  when nothing survives the filter, the full list is attempted so the final
+  error still carries each attempt's real failure.
+- Chromium is never WebSocket-probed during a listing: attaching may require
+  the user to approve a debugging prompt, and that handshake blocks until
+  granted — the connect attempt is where that error surfaces.
 
 ### Changed
 - **New error codes are additive** for 0.1.x clients: `FRAME_NOT_FOUND`,

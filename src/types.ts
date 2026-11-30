@@ -162,8 +162,19 @@ export interface DiscoveryCandidate {
   readonly source: DiscoverySource;
   /** Stable short handle for browser.connect target ('f-9223', 'c-9222'). */
   readonly id?: string;
-  /** Quick TCP probe of the endpoint port — listing only, not a handshake. */
+  /** Port of the endpoint, when it carries one. */
+  readonly port?: number;
+  /** TCP probe of the endpoint port — listing only, not a handshake. */
   readonly reachable?: boolean;
+  /**
+   * Protocol-level verdict: a BiDi endpoint answered `session.status`, or a
+   * Chromium DevTools endpoint is recorded and its port answers. Chromium is
+   * never WebSocket-probed by the listing — attaching may require the user to
+   * approve a new debugging client, and the handshake blocks until granted.
+   */
+  readonly connectable?: boolean;
+  /** Why the endpoint is not connectable; absent when it is. */
+  readonly reason?: string;
   /** True when this candidate is the currently connected endpoint. */
   readonly live?: boolean;
   readonly profilePath?: string;
@@ -194,10 +205,10 @@ export interface SessionManagerLike {
   version(): Promise<{ serverVersion: string; browserVersion?: string }>;
   connect(): Promise<SessionStatus>;
   /**
-   * Connect to a specific discovered browser: candidate id ('f-9444'),
-   * a port ('9444'), or an exact endpoint. Undefined keeps the default
-   * ordered auto-connect. Switching ends the current session first (tabs
-   * stay open — the browser is never closed).
+   * Connect to a specific discovered browser: candidate id ('f-9444'), a
+   * port ('9444'), an exact endpoint, or a profile/user-data path. Undefined
+   * keeps the default ordered auto-connect. Switching ends the current
+   * session first (tabs stay open — the browser is never closed).
    */
   connectTo(target?: string): Promise<SessionStatus>;
   disconnect(): Promise<void>;

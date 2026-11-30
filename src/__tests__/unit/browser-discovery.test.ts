@@ -175,6 +175,66 @@ describe('chromiumEndpointFromDataDir', () => {
     }
   }, 20000);
 
+  it('excludes a modern-Chromium port that 404s every HTTP path (Brave 153)', async () => {
+    // Chromium removed the /json HTTP endpoints: the recorded port answers
+    // 404 with an empty body on every path, yet the DevTools WebSocket works.
+    // The old /json/version liveness check missed this and let a bogus
+    // `f-9222` Firefox candidate through (0.2.0 Wave 2).
+    const cdp = createServer((_request, response) => {
+      response.writeHead(404, { 'content-type': 'text/html' });
+      response.end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      cdp.once('error', reject);
+      cdp.listen(0, '127.0.0.1', resolve);
+    });
+    const address = cdp.address() as AddressInfo;
+    const dir = dataDirWith(`${address.port}\n/devtools/browser/brave\n`);
+    try {
+      const candidates = await discoverBrowsers(
+        loadConfig({ BIDI_CHROMIUM_DATA_DIR: dir, BIDI_PORT: String(address.port) })
+      );
+      expect(candidates.map((candidate) => candidate.endpoint)).not.toContain(
+        `ws://127.0.0.1:${address.port}/session`
+      );
+      expect(candidates).toContainEqual(
+        expect.objectContaining({
+          endpoint: `ws://127.0.0.1:${address.port}/devtools/browser/brave`,
+          browserFamily: 'chromium',
+        })
+      );
+    } finally {
+      cdp.closeAllConnections();
+      await new Promise<void>((resolve) => cdp.close(() => resolve()));
+    }
+  }, 20000);
+
+  it('keeps a recorded port probeable when a Firefox answers there', async () => {
+    // §6: a stale Chromium record must not shadow a live Firefox Remote
+    // Agent on the same port — the httpd.js fingerprint wins.
+    const agent = createServer((_request, response) => {
+      response.writeHead(200, { server: 'httpd.js', 'content-type': 'text/html' });
+      response.end('<h1>httpd.js</h1>');
+    });
+    await new Promise<void>((resolve, reject) => {
+      agent.once('error', reject);
+      agent.listen(0, '127.0.0.1', resolve);
+    });
+    const address = agent.address() as AddressInfo;
+    const dir = dataDirWith(`${address.port}\n/devtools/browser/stale\n`);
+    try {
+      const candidates = await discoverBrowsers(
+        loadConfig({ BIDI_CHROMIUM_DATA_DIR: dir, BIDI_PORT: String(address.port) })
+      );
+      expect(candidates.map((candidate) => candidate.endpoint)).toContain(
+        `ws://127.0.0.1:${address.port}/session`
+      );
+    } finally {
+      agent.closeAllConnections();
+      await new Promise<void>((resolve) => agent.close(() => resolve()));
+    }
+  }, 20000);
+
   it('probes a dead dir-scanned Chromium port so a Firefox there is not shadowed', async () => {
     // No CDP server on this port: the recorded port must stay probeable (§6).
     const dir = dataDirWith('9444\n/devtools/browser/abc\n');
