@@ -1,7 +1,8 @@
 import { WebSocket } from 'ws';
-import type { ActionableErrorCode, BiDiEvent, BiDiMessage } from '../types.js';
+import type { ActionableErrorCode, BiDiEvent, BiDiMessage, BiDiRequestOptions } from '../types.js';
 import type { BiDiSocket } from './chromium-mapper.js';
 import { ActionableError } from '../utils/errors.js';
+import { abortableSleep, throwIfAborted } from '../utils/abort.js';
 
 interface PendingRequest {
   resolve: (value: Record<string, unknown>) => void;
@@ -9,6 +10,15 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
   /** The BiDi method behind this request; stamped into every failure. */
   method: string;
+  mutation: boolean;
+  dispatched: boolean;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  closeTimeout?: () => number | undefined;
+}
+
+export interface BiDiClientCloseOptions {
+  readonly timeoutMs?: number;
 }
 
 /** Firefox 403s the first upgrade while finishing initialization; retry. */
@@ -26,7 +36,7 @@ export interface BiDiClientOptions {
    * the Chromium mapper facade. Must satisfy the `ws`-like BiDiSocket
    * surface; the returned socket is treated as a WebSocket internally.
    */
-  readonly openSocket?: () => Promise<BiDiSocket>;
+  readonly openSocket?: (signal?: AbortSignal) => Promise<BiDiSocket>;
 }
 
 /**
@@ -97,7 +107,7 @@ function failureDetails(
 export class BiDiClient {
   readonly url: string;
   readonly #timeoutMs: number;
-  readonly #openSocketFn?: () => Promise<BiDiSocket>;
+  readonly #openSocketFn?: (signal?: AbortSignal) => Promise<BiDiSocket>;
   readonly #pending = new Map<number, PendingRequest>();
   readonly #eventHandlers = new Set<(event: BiDiEvent) => void>();
   readonly #closeHandlers = new Set<() => void>();
@@ -106,6 +116,8 @@ export class BiDiClient {
   #state: BiDiClientState = 'disconnected';
   #nextId = 1;
   #generation = 0;
+  #connectReject?: (error: ActionableError) => void;
+  #closePromise?: Promise<void>;
 
   constructor(options: BiDiClientOptions) {
     this.url = options.url;
@@ -132,7 +144,8 @@ export class BiDiClient {
     };
   }
 
-  async connect(): Promise<void> {
+  async connect(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     if (this.#state === 'connected') {
       return;
     }
@@ -166,8 +179,9 @@ export class BiDiClient {
     // A failed upgrade never creates a session, so a bounded retry is safe.
     let lastError: unknown;
     for (let attempt = 0; attempt < HANDSHAKE_RETRIES + 1; attempt++) {
+      throwIfAborted(signal);
       try {
-        await this.#openSocket();
+        await this.#openSocket(signal);
         // The socket can drop between 'open' and this line (e.g. the mapper
         // dies immediately): never report a connection that owns a dead socket.
         if (this.#state !== 'connecting') {
@@ -188,7 +202,7 @@ export class BiDiClient {
         if (!retryable) {
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_RETRY_DELAY_MS));
+        await abortableSleep(HANDSHAKE_RETRY_DELAY_MS, signal);
       }
     }
 
@@ -197,7 +211,8 @@ export class BiDiClient {
   }
 
   /** One full socket-open attempt (WebSocket or mapper facade). */
-  #openSocket(): Promise<void> {
+  #openSocket(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     this.#closeHandlersFired = false;
     return new Promise<void>((resolve, reject) => {
       let socket: WebSocket | undefined;
@@ -206,11 +221,13 @@ export class BiDiClient {
 
       const settle = (
         state: BiDiClientState,
-        code: 'CONNECTION_FAILED' | 'CONNECTION_CLOSED',
+        code: 'CONNECTION_FAILED' | 'CONNECTION_CLOSED' | 'CANCELLED',
         message: string,
         cause?: unknown
       ): void => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.#connectReject = undefined;
         this.#generation += 1;
         if (socket !== undefined) {
           if (this.#socket === socket) {
@@ -237,11 +254,25 @@ export class BiDiClient {
         );
       };
 
+      this.#connectReject = (error) => {
+        settle('disconnected', 'CONNECTION_CLOSED', error.message, error);
+      };
       const timer = setTimeout(() => {
+        if (generation !== this.#generation || this.#state !== 'connecting') {
+          return;
+        }
         settle('disconnected', 'CONNECTION_FAILED', `Timed out connecting to ${this.url}.`);
       }, this.#timeoutMs);
+      const onAbort = (): void => {
+        settle('disconnected', 'CANCELLED', 'BiDi connection was cancelled.');
+      };
+      if (signal?.aborted === true) {
+        onAbort();
+      } else {
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }
 
-      void this.#createSocket().then(
+      void this.#createSocket(signal).then(
         (created) => {
           // The attempt may have timed out or been superseded while the
           // custom opener was still working.
@@ -272,22 +303,33 @@ export class BiDiClient {
               return;
             }
             clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            this.#connectReject = undefined;
             resolve();
           });
 
           socket.on('message', (data) => {
+            if (abandoned()) {
+              return;
+            }
             this.#handleMessage(String(data));
           });
 
           socket.on('close', () => {
+            if (abandoned()) {
+              return;
+            }
             clearTimeout(timer);
-            this.#state = 'disconnected';
-            this.#failPending('CONNECTION_CLOSED', 'BiDi connection closed.');
+            settle('disconnected', 'CONNECTION_CLOSED', 'BiDi connection closed.');
             this.#fireClose();
           });
         },
         (error) => {
+          if (generation !== this.#generation || this.#state !== 'connecting') {
+            return;
+          }
           clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
           settle(
             'disconnected',
             'CONNECTION_FAILED',
@@ -303,21 +345,27 @@ export class BiDiClient {
    * Create the raw socket: a plain WebSocket for Firefox-family BiDi
    * endpoints, or the mapper facade for Chromium.
    */
-  #createSocket(): Promise<WebSocket> {
+  #createSocket(signal?: AbortSignal): Promise<WebSocket> {
     if (this.#openSocketFn === undefined) {
       return Promise.resolve(new WebSocket(this.url));
     }
     // The facade satisfies the ws surface this client uses; the cast keeps
     // the single socket field untyped-union free.
-    return this.#openSocketFn().then(
+    return this.#openSocketFn(signal).then(
       (facade) => facade as unknown as WebSocket
     );
   }
 
   async request(
     method: string,
-    params: Record<string, unknown> = {}
+    params: Record<string, unknown> = {},
+    options: BiDiRequestOptions = {}
   ): Promise<Record<string, unknown>> {
+    const mutation = options.mutation ?? true;
+    throwIfAborted(options.signal, {
+      method,
+      ...(mutation ? { outcome: 'not-dispatched' } : {}),
+    });
     const socket = this.#socket;
     if (socket === undefined || this.#state !== 'connected') {
       throw new ActionableError('CONNECTION_FAILED', 'Not connected to a BiDi endpoint.');
@@ -326,25 +374,99 @@ export class BiDiClient {
     const id = this.#nextId++;
     const message = { id, method, params };
     const timer = setTimeout(() => {
-      const pending = this.#pending.get(id);
-      if (pending !== undefined) {
-        this.#pending.delete(id);
-        pending.reject(
-          new ActionableError('TIMEOUT', `Timed out waiting for ${method}.`, {
-            details: failureDetails(method, undefined),
-          })
-        );
-      }
+      void this.#rejectRequest(
+        id,
+        new ActionableError('TIMEOUT', `Timed out waiting for ${method}.`, {
+          details: failureDetails(method, undefined),
+        })
+      ).catch(() => undefined);
     }, this.#timeoutMs);
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject, timer, method });
-      socket.send(JSON.stringify(message));
+      const onAbort = (): void => {
+        void this.#rejectRequest(
+          id,
+          new ActionableError('CANCELLED', `${method} was cancelled.`, {
+            details: failureDetails(method, undefined),
+          })
+        ).catch(() => undefined);
+      };
+      this.#pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        method,
+        mutation,
+        dispatched: true,
+        signal: options.signal,
+        onAbort,
+        closeTimeout: options.closeTimeout,
+      });
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        socket.send(JSON.stringify(message));
+      } catch (error) {
+        void this.#rejectRequest(id, error, true).catch(() => undefined);
+      }
     });
   }
 
-  async close(): Promise<void> {
+  async #rejectRequest(id: number, error: unknown, transportFailed = false): Promise<void> {
+    const pending = this.#pending.get(id);
+    if (pending === undefined) {
+      return;
+    }
+    this.#pending.delete(id);
+    clearTimeout(pending.timer);
+    if (pending.onAbort !== undefined && pending.signal !== undefined) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
+    const actionable =
+      error instanceof ActionableError
+        ? error
+        : new ActionableError('CONNECTION_FAILED', 'The BiDi request failed.', {
+            cause: error,
+            details: failureDetails(pending.method, undefined),
+          });
+    if (pending.dispatched && (pending.mutation || transportFailed)) {
+      await this.close({ timeoutMs: pending.closeTimeout?.() }).catch(() => undefined);
+      if (pending.mutation) {
+        pending.reject(
+          new ActionableError(actionable.code, actionable.message, {
+            fix: actionable.fix,
+            cause: actionable,
+            details: { ...actionable.details, method: pending.method, outcome: 'unknown' },
+          })
+        );
+      } else {
+        pending.reject(actionable);
+      }
+      return;
+    }
+    pending.reject(actionable);
+  }
+
+  close(options: BiDiClientCloseOptions = {}): Promise<void> {
+    if (this.#closePromise !== undefined) {
+      return this.#closePromise;
+    }
+    const closing = this.#close(options);
+    this.#closePromise = closing;
+    void closing.finally(() => {
+      if (this.#closePromise === closing) {
+        this.#closePromise = undefined;
+      }
+    }).catch(() => undefined);
+    return closing;
+  }
+
+  async #close(options: BiDiClientCloseOptions): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? Math.min(this.#timeoutMs, 5_000);
     const socket = this.#socket;
+    const rejectConnect = this.#connectReject;
+    this.#connectReject = undefined;
+    rejectConnect?.(new ActionableError('CONNECTION_CLOSED', 'BiDi connection closed during connect.'));
+    this.#generation += 1;
     this.#socket = undefined;
     this.#state = 'disconnected';
     this.#failPending('CONNECTION_CLOSED', 'BiDi connection closed.');
@@ -354,18 +476,33 @@ export class BiDiClient {
     }
 
     await new Promise<void>((resolve) => {
-      if (socket.readyState === socket.CLOSED) {
+      const finish = (): void => {
+        clearTimeout(timer);
         resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          socket.on('error', () => {});
+          socket.terminate();
+        } catch {
+          // The deadline is still a completed local cleanup.
+        }
+        finish();
+      }, timeoutMs);
+      if (socket.readyState === socket.CLOSED) {
+        finish();
         return;
       }
-      socket.once('close', () => resolve());
-      // `close()` throws synchronously on a CONNECTING socket; the 'error'
-      // and 'close' events still arrive and resolve the promise. The
-      // listener goes first so a synchronous emit cannot be missed.
+      socket.once('close', finish);
       try {
         socket.close();
       } catch {
-        // Socket is still handshaking; the close events will follow.
+        try {
+          socket.terminate();
+          finish();
+        } catch {
+          // The close-event deadline remains the fallback.
+        }
       }
     });
   }
@@ -392,6 +529,9 @@ export class BiDiClient {
 
     this.#pending.delete(message.id);
     clearTimeout(pending.timer);
+    if (pending.onAbort !== undefined && pending.signal !== undefined) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
 
     if (message.type === 'success') {
       pending.resolve(message.result);
@@ -430,15 +570,21 @@ export class BiDiClient {
   }
 
   #failPending(
-    code: 'CONNECTION_CLOSED' | 'CONNECTION_FAILED',
+    code: 'CONNECTION_CLOSED' | 'CONNECTION_FAILED' | 'CANCELLED',
     message: string
   ): void {
     this.#fireClose();
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timer);
+      if (pending.onAbort !== undefined && pending.signal !== undefined) {
+        pending.signal.removeEventListener('abort', pending.onAbort);
+      }
       pending.reject(
         new ActionableError(code, message, {
-          details: failureDetails(pending.method, undefined),
+          details: {
+            ...failureDetails(pending.method, undefined),
+            ...(pending.mutation && pending.dispatched ? { outcome: 'unknown' } : {}),
+          },
         })
       );
     }

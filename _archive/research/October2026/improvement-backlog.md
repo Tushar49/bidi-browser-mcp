@@ -64,7 +64,7 @@ Effort: S ≤ 1 day, M ≤ 3 days, L ≤ 1 week, XL > 1 week.
 
 | Item | Reason |
 |---|---|
-| Chrome/CDP support | Separate `cdp-browser-mcp` product |
+| External ChromeDriver/CDP sidecar | Rejected; direct CDP through the in-process `chromium-bidi` mapper is adopted |
 | Firefox launcher/bundled browser | Breaks attach-only identity; adds download/update burden |
 | Juggler backend | Playwright-specific, patched build, not the user's Firefox |
 | Stealth/anti-detect | `navigator.webdriver` is true; dishonest and fragile |

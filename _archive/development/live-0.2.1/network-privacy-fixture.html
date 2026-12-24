@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Network privacy acceptance</title>
+<script>
+  const large = location.pathname === '/sensitive-large';
+  const path = large ? '/large' : '/data';
+  const query = large ? `pad=${'y'.repeat(70000)}EVENT_SENTINEL` : 'token=secret';
+  const body = large ? `${'x'.repeat(70000)}EVENT_SENTINEL` : 'post-secret';
+  fetch(`${path}?${query}#fragment`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer authorization-secret',
+      'Content-Type': 'text/plain',
+    },
+    credentials: 'include',
+    body,
+  }).then((response) => response.text()).then(() => {
+    document.body.dataset.finished = 'true';
+  }).catch(() => {
+    document.body.dataset.finished = 'error';
+  });
+</script>

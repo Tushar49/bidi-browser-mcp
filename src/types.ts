@@ -11,6 +11,7 @@ export interface Config {
   readonly wsUrl?: string;
   readonly profileDir?: string;
   readonly timeoutMs: number;
+  readonly shutdownTimeoutMs: number;
   readonly toolset: Toolset;
   readonly outputMode: OutputMode;
   readonly maxInlineLen: number;
@@ -21,10 +22,16 @@ export interface Config {
   readonly allowExtensionInstall: boolean;
   readonly allowBrowserClose: boolean;
   readonly allowRemote: boolean;
-  /** BIDI_ENABLE_NETWORK: the network wait tool is active. */
+  /** BIDI_ENABLE_NETWORK: subscribe to network events and enable network waits. */
   readonly enableNetwork: boolean;
+  /** BIDI_ALLOW_SENSITIVE_OUTPUT: retain bounded raw network params independently. */
+  readonly allowSensitiveOutput: boolean;
   /** BIDI_ALLOW_SCRIPT_EVAL: free-form script.evaluate is allowed. */
   readonly allowScriptEval: boolean;
+  /** BIDI_ALLOW_UPLOAD: operator approval for trusted-root file uploads. */
+  readonly allowUpload: boolean;
+  /** BIDI_UPLOAD_ROOTS: realpath-validated directories allowed for uploads. */
+  readonly uploadRoots: readonly string[];
   readonly discoveryRoots: readonly string[];
   /** Chromium user-data dirs to look for a `DevToolsActivePort` file in. */
   readonly chromiumDataDirs: readonly string[];
@@ -35,6 +42,8 @@ export interface ServerContext {
   readonly config: Config;
   readonly startedAt: number;
   readonly session?: SessionManagerLike;
+  /** MCP request cancellation, scoped by ToolRegistry.dispatch. */
+  readonly signal?: AbortSignal;
 }
 
 export interface JsonSchema {
@@ -88,6 +97,8 @@ export type ActionableErrorCode =
   | 'ELEMENT_NOT_FOUND'
   | 'NOT_INTERACTABLE'
   | 'STALE_UID'
+  | 'STALE_SESSION'
+  | 'CANCELLED'
   | 'NAVIGATION_FAILED'
   | 'SCRIPT_ERROR'
   | 'UNSUPPORTED'
@@ -166,16 +177,11 @@ export interface DiscoveryCandidate {
   readonly port?: number;
   /** TCP probe of the endpoint port — listing only, not a handshake. */
   readonly reachable?: boolean;
-  /**
-   * Protocol-level verdict: a BiDi endpoint answered `session.status`, or a
-   * Chromium DevTools endpoint is recorded and its port answers. Chromium is
-   * never WebSocket-probed by the listing — attaching may require the user to
-   * approve a new debugging client, and the handshake blocks until granted.
-   */
+  /** True only when a new session can be established, not when one is reusable. */
   readonly connectable?: boolean;
-  /** Why the endpoint is not connectable; absent when it is. */
+  /** Why the endpoint is not connectable, including owned/reusable live state. */
   readonly reason?: string;
-  /** True when this candidate is the currently connected endpoint. */
+  /** True when this server owns the current session and can reuse it. */
   readonly live?: boolean;
   readonly profilePath?: string;
   readonly processId?: number;
@@ -199,23 +205,53 @@ export interface SessionStatus {
   readonly contexts?: number;
 }
 
+export interface RecoveryRecord {
+  readonly endpoint: string;
+  readonly sessionId: string;
+}
+
+export interface RecoveryApproval extends RecoveryRecord {
+  readonly approve: true;
+}
+
+export interface RecoveryCliResult {
+  readonly exitCode: 0 | 1 | 2 | 130 | 143;
+  readonly ended: boolean;
+  readonly recordRemoved: boolean;
+  readonly outcome?: 'unknown';
+}
+
+export type CliCommand =
+  | { readonly kind: 'stdio' }
+  | { readonly kind: 'recover'; readonly approval: RecoveryApproval };
+
+export interface BiDiRequestOptions {
+  readonly signal?: AbortSignal;
+  /** Conservative default is true; Task 4 uses this for honest outcomes. */
+  readonly mutation?: boolean;
+  /** Remaining cleanup time when request abandonment must share a deadline. */
+  readonly closeTimeout?: () => number | undefined;
+}
+
 export interface SessionManagerLike {
+  captureLease(signal?: AbortSignal): SessionLease;
   status(): Promise<SessionStatus>;
   profiles(): Promise<readonly DiscoveryCandidate[]>;
   version(): Promise<{ serverVersion: string; browserVersion?: string }>;
-  connect(): Promise<SessionStatus>;
+  connect(signal?: AbortSignal): Promise<SessionStatus>;
   /**
    * Connect to a specific discovered browser: candidate id ('f-9444'), a
    * port ('9444'), an exact endpoint, or a profile/user-data path. Undefined
    * keeps the default ordered auto-connect. Switching ends the current
    * session first (tabs stay open — the browser is never closed).
    */
-  connectTo(target?: string): Promise<SessionStatus>;
-  disconnect(): Promise<void>;
+  connectTo(target?: string, signal?: AbortSignal): Promise<SessionStatus>;
+  disconnect(signal?: AbortSignal): Promise<void>;
   /** Send a BiDi command on the live session. */
   request(
     method: string,
-    params?: Record<string, unknown>
+    params?: Record<string, unknown>,
+    options?: BiDiRequestOptions
   ): Promise<Record<string, unknown>>;
   /**
    * Re-resolve a snapshot uid in the live page before dispatching input
@@ -229,13 +265,22 @@ export interface SessionManagerLike {
   verifyElementPlan(element: ElementInfo, context: string, uid: string): Promise<void>;
   /** Present while a session is live; undefined after disconnect. */
   readonly runtime?: ConnectionRuntimeLike;
+  /** Whether the current client is loopback; false when disconnected. */
+  isLoopbackConnection(): boolean;
+}
+
+export interface SessionLease extends SessionManagerLike {
+  readonly epoch: number;
+  /** Dispose linked shutdown/request listeners when dispatch settles. */
+  dispose?(): void;
 }
 
 /** Minimal transport surface the connection/session layer needs. */
 export interface BiDiClientLike {
   request(
     method: string,
-    params?: Record<string, unknown>
+    params?: Record<string, unknown>,
+    options?: BiDiRequestOptions
   ): Promise<Record<string, unknown>>;
   onEvent(handler: (event: BiDiEvent) => void): () => void;
 }
@@ -283,11 +328,15 @@ export interface ConsoleEntry {
   readonly receivedAt: number;
 }
 
-/** A buffered raw BiDi event. */
+/** A buffered BiDi event; network params are projected or bounded at ingestion. */
 export interface EventRecord {
   readonly method: string;
   readonly params: Record<string, unknown>;
   readonly receivedAt: number;
+  /** Sensitive network clone reached a string or serialized-event budget. */
+  readonly truncated?: true;
+  /** Serialized character count observed before bounded sensitive cloning. */
+  readonly observedChars?: number;
 }
 
 export interface EventFilter {
@@ -313,7 +362,7 @@ export interface EventPipelineLike {
    * Add an additive mid-session subscription (network gate). Idempotent:
    * already-subscribed methods are skipped.
    */
-  addSubscription(events: readonly string[]): Promise<void>;
+  addSubscription(events: readonly string[], options?: BiDiRequestOptions): Promise<void>;
   /** Methods this pipeline currently subscribes to (base + additive). */
   subscribedMethods(): readonly string[];
   /** Buffered console entries mapped from log.eventAdded frames. */
@@ -331,10 +380,10 @@ export interface EventPipelineLike {
 
 export interface ContextManagerLike {
   /** Authoritative tab list (fresh getTree) merged with local selection. */
-  list(): Promise<readonly TabInfo[]>;
+  list(options?: BiDiRequestOptions): Promise<readonly TabInfo[]>;
   /** Resolve a tool's target context: explicit id, else the selected tab. */
-  ensureContext(context?: string): Promise<string>;
-  select(context: string): Promise<TabInfo>;
+  ensureContext(context?: string, options?: BiDiRequestOptions): Promise<string>;
+  select(context: string, options?: BiDiRequestOptions): Promise<TabInfo>;
   /** Handle one incoming event. Called by the session wiring, not tools. */
   handleEvent(event: BiDiEvent): void;
   forget(context: string): void;

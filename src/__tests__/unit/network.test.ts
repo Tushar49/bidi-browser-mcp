@@ -3,6 +3,8 @@ import { loadConfig } from '../../config.js';
 import { NETWORK_SUBSCRIBED_EVENTS } from '../../connection/event-pipeline.js';
 import { SessionManager } from '../../session/session-manager.js';
 import { networkTool } from '../../tools/network.js';
+import { observeTool } from '../../tools/observe.js';
+import { toToolResult } from '../../utils/result.js';
 import type { ServerContext } from '../../types.js';
 import { MockBiDiServer } from '../mocks/bidi-server.js';
 
@@ -39,6 +41,94 @@ describe('network tool (live session via mock)', () => {
       (r) => r.method !== 'session.subscribe' ||
         !(r.params?.events as string[] | undefined)?.some((e) => e.startsWith('network.'))
     )).toBe(true);
+  });
+
+  it('does not subscribe when sensitive output is enabled without the network gate', async () => {
+    server = new MockBiDiServer();
+    ctx = await makeContext(server, { BIDI_ALLOW_SENSITIVE_OUTPUT: '1' });
+
+    await expect(networkTool.handler({ action: 'wait' }, ctx)).rejects.toMatchObject({
+      code: 'UNSUPPORTED',
+    });
+    expect(server.requests.every(
+      (request) => request.method !== 'session.subscribe' ||
+        !(request.params?.events as string[] | undefined)?.some((event) => event.startsWith('network.'))
+    )).toBe(true);
+  });
+
+  it('projects URLs before filtering and strips secrets from both observe output channels', async () => {
+    server = new MockBiDiServer();
+    ctx = await makeContext(server, { BIDI_ENABLE_NETWORK: '1' });
+    server.sendEvent('network.responseCompleted', {
+      context: 'mock-context',
+      request: {
+        request: 'r1',
+        method: 'POST',
+        url: 'https://user:pass@example.test/path?token=secret#fragment',
+        headers: { Cookie: 'cookie-secret', Authorization: 'authorization-secret' },
+        postData: { text: 'post-secret' },
+      },
+      response: { status: 200, body: { text: 'response-secret' } },
+    });
+
+    const matched = await networkTool.handler({
+      action: 'wait',
+      until: 'response',
+      urlPattern: 'example.test/path',
+    }, ctx);
+    expect(matched.data).toMatchObject({ url: 'https://example.test/path' });
+
+    const observed = await observeTool.handler({
+      action: 'events',
+      methods: ['network.responseCompleted'],
+    }, ctx);
+    const output = JSON.stringify(toToolResult(observed, 100_000, 'full'));
+    for (const sentinel of ['user:pass', 'token=secret', 'fragment', 'cookie-secret', 'authorization-secret', 'post-secret', 'response-secret']) {
+      expect(output).not.toContain(sentinel);
+    }
+    expect(output).toContain('https://example.test/path');
+    await expect(networkTool.handler({
+      action: 'wait',
+      until: 'response',
+      urlPattern: 'token=secret',
+      timeout: 20,
+    }, ctx)).rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
+
+  it('matches a bounded raw URL only in sensitive mode while returning a projected summary', async () => {
+    server = new MockBiDiServer();
+    ctx = await makeContext(server, {
+      BIDI_ENABLE_NETWORK: '1',
+      BIDI_ALLOW_SENSITIVE_OUTPUT: '1',
+    });
+    server.sendEvent('network.responseCompleted', {
+      context: 'mock-context',
+      request: {
+        request: 'r1',
+        method: 'POST',
+        url: 'https://user:pass@example.test/path?token=secret#fragment',
+        postData: { text: 'post-secret' },
+      },
+      response: { status: 200, body: { text: 'response-secret' } },
+    });
+
+    const matched = await networkTool.handler({
+      action: 'wait',
+      until: 'response',
+      urlPattern: 'token=secret',
+      timeout: 100,
+    }, ctx);
+    expect(matched.data).toMatchObject({ url: 'https://example.test/path' });
+    const waitOutput = JSON.stringify(toToolResult(matched, 100_000, 'full'));
+    expect(waitOutput).not.toContain('token=secret');
+    expect(waitOutput).not.toContain('post-secret');
+    expect(waitOutput).not.toContain('response-secret');
+
+    const observed = await observeTool.handler({
+      action: 'events',
+      methods: ['network.responseCompleted'],
+    }, ctx);
+    expect(JSON.stringify(observed.data)).toContain('post-secret');
   });
 
   it('subscribes additively once and matches a buffered response', async () => {
@@ -102,6 +192,18 @@ describe('network tool (live session via mock)', () => {
       code: 'TIMEOUT',
       message: expect.stringContaining('no matching response'),
     });
+  });
+
+  it('cancels between polls with CANCELLED', async () => {
+    server = new MockBiDiServer();
+    ctx = await makeContext(server, { BIDI_ENABLE_NETWORK: '1' });
+    const controller = new AbortController();
+    ctx = { ...ctx, signal: controller.signal };
+    const waiting = networkTool.handler({ action: 'wait', timeout: 5_000 }, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    controller.abort();
+
+    await expect(waiting).rejects.toMatchObject({ code: 'CANCELLED' });
   });
 
   it('matches requests with until: request', async () => {

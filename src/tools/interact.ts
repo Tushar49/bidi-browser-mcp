@@ -1,10 +1,11 @@
 import type { ElementInfo, JsonSchema, ServerContext } from '../types.js';
 import { COMMON_PARAMS, defineTool, requireAction } from './base-tool.js';
-import { ActionableError } from '../utils/errors.js';
+import { ActionableError, shouldPreserveLifecycleError } from '../utils/errors.js';
 import { unwrapBiDiValue } from '../utils/bidi-value.js';
 import { elementScriptSource } from '../snapshot/element-script.js';
 import { resolveElement, resolvePlan } from '../snapshot/element-resolver.js';
 import { ok } from '../utils/result.js';
+import { validateUploadFiles } from './upload-policy.js';
 
 type Session = NonNullable<ServerContext['session']>;
 type ElementPlan = ReturnType<typeof resolvePlan>;
@@ -36,7 +37,7 @@ const INPUT_SCHEMA: JsonSchema = {
     },
     value: {
       type: 'string',
-      description: 'Text for type, key name for press (e.g. Enter), or comma-separated file paths for upload.',
+      description: 'Text for type, key name for press (e.g. Enter), or comma-separated absolute file paths for upload. Upload requires BIDI_ALLOW_UPLOAD=1, BIDI_UPLOAD_ROOTS, and a loopback session; paths are never echoed.',
     },
     option: {
       type: 'string',
@@ -126,7 +127,10 @@ const FOCUS_BODY = `(el) => {
 /** clear: the click comes first; this only re-anchors the selection. */
 const SELECT_ALL_BODY = '(el) => { el.focus(); if (el.select) el.select(); }';
 
-const READ_VALUE_BODY = `(el) => ({ value: 'value' in el && el.value !== undefined ? String(el.value) : String(el.textContent || '') })`;
+const READ_VALUE_STATE_BODY = `(el) => {
+  const effective = 'value' in el && el.value !== undefined ? String(el.value) : String(el.textContent || '');
+  return { length: effective.length, empty: effective.length === 0 };
+}`;
 
 const READ_CHECKED_BODY = `(el) => ({ checked: 'checked' in el ? Boolean(el.checked) : null })`;
 
@@ -292,12 +296,18 @@ async function performInput(
   context: string,
   actions: readonly Record<string, unknown>[]
 ): Promise<void> {
+  let failure: unknown;
   try {
-    await session.request('input.performActions', { context, actions });
+    await session.request('input.performActions', { context, actions }, { mutation: true });
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    // releaseActions is a no-op when nothing is held; a failure here must not
-    // mask the original error, so it is deliberately contained.
-    await session.request('input.releaseActions', { context }).catch(() => undefined);
+    // Do not issue another mutation after cancellation, stale lease, or an
+    // uncertain dispatched result. Otherwise release is best-effort cleanup.
+    if (!shouldPreserveLifecycleError(failure)) {
+      await session.request('input.releaseActions', { context }, { mutation: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -318,7 +328,7 @@ async function resolveDispatchContext(
   }
   let current = topContext;
   for (const selector of frame) {
-    const tree = await session.request('browsingContext.getTree', { root: current });
+    const tree = await session.request('browsingContext.getTree', { root: current }, { mutation: false });
     const children = directChildContexts(tree, current);
     let next: string | undefined;
     for (const child of children) {
@@ -326,7 +336,7 @@ async function resolveDispatchContext(
         expression: `(() => { try { return window.frameElement ? window.frameElement.matches(${JSON.stringify(selector)}) : false; } catch (e) { return false; } })()`,
         awaitPromise: true,
         target: { context: child },
-      });
+      }, { mutation: false });
       if (unwrapBiDiValue(probe.result) === true) {
         next = child;
         break;
@@ -381,7 +391,8 @@ async function callOnElement(
   context: string,
   plan: ElementPlan,
   body: string,
-  extraArgs?: Record<string, unknown>
+  extraArgs?: Record<string, unknown>,
+  readOnly = false
 ): Promise<CallOutcome> {
   const declaration = elementScriptSource(plan, body, extraArgs);
   const result = await session.request('script.callFunction', {
@@ -391,7 +402,7 @@ async function callOnElement(
     // input.setFiles; plain values are unaffected.
     resultOwnership: 'root',
     target: { context },
-  });
+  }, { mutation: !readOnly });
   const record = unwrapBiDiValue(result.result) as Record<string, unknown> | null;
   if (record === null || typeof record !== 'object') {
     throw new ActionableError('STALE_UID', 'The element could not be re-resolved for the action.', {
@@ -421,10 +432,14 @@ function checkedOf(outcome: CallOutcome): boolean | null {
     : null;
 }
 
-function valueOf(outcome: CallOutcome): string | null {
+function valueStateOf(outcome: CallOutcome): { length: number; empty: boolean } | null {
   const value = outcome.value;
-  return value !== null && typeof value === 'object' && 'value' in value
-    ? ((value as Record<string, unknown>).value as string | null)
+  if (value === null || typeof value !== 'object') {
+    return null;
+  }
+  const state = value as Record<string, unknown>;
+  return typeof state.length === 'number' && typeof state.empty === 'boolean'
+    ? { length: state.length, empty: state.empty }
     : null;
 }
 
@@ -432,7 +447,7 @@ export const interactTool = defineTool({
   name: 'interact',
   title: 'Interact',
   description:
-    'Act on page elements by snapshot uid: click, type, clear, press, check, select, scroll, upload. The uid is re-verified in the live page before anything is dispatched.',
+    'Act on page elements by snapshot uid: click, type, clear, press, check, select, scroll, upload. The uid is re-verified in the live page before anything is dispatched. Type returns only valueLength; clear returns only cleared, never field contents.',
   toolset: 'core',
   actions: ACTIONS,
   inputSchema: INPUT_SCHEMA,
@@ -441,7 +456,7 @@ export const interactTool = defineTool({
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
-    openWorldHint: false,
+    openWorldHint: true,
   },
   handler: async (args, ctx) => {
     const action = requireAction(args, 'interact', ACTIONS);
@@ -451,6 +466,24 @@ export const interactTool = defineTool({
       throw new ActionableError('CONNECTION_FAILED', 'No live browser session.', {
         fix: 'Call browser.connect first.',
       });
+    }
+
+    // Upload policy and every filesystem check finish before context resolution,
+    // element verification, or any other browser command.
+    let validatedUploadFiles: readonly string[] = [];
+    if (action === 'upload') {
+      const raw = stringArg(args, 'value');
+      if (raw === undefined) {
+        throw new ActionableError('INVALID_ARGUMENT', 'interact.upload requires value.', {
+          fix: 'Pass one or more absolute file paths, comma-separated.',
+        });
+      }
+      const candidates = raw.split(',').map((file) => file.trim()).filter((file) => file !== '');
+      validatedUploadFiles = validateUploadFiles(
+        ctx.config,
+        candidates,
+        session.isLoopbackConnection()
+      );
     }
 
     // scroll and press work without an element; everything else needs a uid.
@@ -489,6 +522,7 @@ export const interactTool = defineTool({
       }
     }
 
+    let primaryError: unknown;
     try {
       switch (action) {
         case 'click': {
@@ -520,8 +554,8 @@ export const interactTool = defineTool({
               ]),
             },
           ]);
-          const read = await callOnElement(session, context, plan, READ_VALUE_BODY);
-          return ok(action, { uid, value: valueOf(read) });
+          const read = await callOnElement(session, context, plan, READ_VALUE_STATE_BODY, undefined, true);
+          return ok(action, { uid, valueLength: valueStateOf(read)?.length ?? 0 });
         }
 
         case 'clear': {
@@ -541,9 +575,8 @@ export const interactTool = defineTool({
               ],
             },
           ]);
-          const read = await callOnElement(session, context, plan, READ_VALUE_BODY);
-          const finalValue = valueOf(read) ?? '';
-          return ok(action, { uid, value: finalValue, cleared: finalValue === '' });
+          const read = await callOnElement(session, context, plan, READ_VALUE_STATE_BODY, undefined, true);
+          return ok(action, { uid, cleared: valueStateOf(read)?.empty === true });
         }
 
         case 'press': {
@@ -571,7 +604,7 @@ export const interactTool = defineTool({
 
         case 'check': {
           const plan = requirePlan(element, uid as string);
-          const before = checkedOf(await callOnElement(session, context, plan, READ_CHECKED_BODY));
+          const before = checkedOf(await callOnElement(session, context, plan, READ_CHECKED_BODY, undefined, true));
           if (before === null) {
             throw new ActionableError(
               'UNSUPPORTED',
@@ -586,7 +619,7 @@ export const interactTool = defineTool({
             const dispatchContext = await resolveDispatchContext(session, context, plan.frame);
             await clickElement(session, context, dispatchContext, plan);
           }
-          const after = checkedOf(await callOnElement(session, context, plan, READ_CHECKED_BODY));
+          const after = checkedOf(await callOnElement(session, context, plan, READ_CHECKED_BODY, undefined, true));
           return ok(action, { uid, checked: after });
         }
 
@@ -642,24 +675,13 @@ export const interactTool = defineTool({
             expression: '({ x: window.scrollX, y: window.scrollY })',
             awaitPromise: true,
             target: { context },
-          });
+          }, { mutation: false });
           const at = (unwrapBiDiValue(position.result) ?? {}) as { x?: number; y?: number };
           return ok(action, { direction, x: at.x ?? null, y: at.y ?? null });
         }
 
         case 'upload': {
-          const raw = stringArg(args, 'value');
-          if (raw === undefined) {
-            throw new ActionableError('INVALID_ARGUMENT', 'interact.upload requires value.', {
-              fix: 'Pass one or more absolute file paths, comma-separated.',
-            });
-          }
-          const files = raw.split(',').map((file) => file.trim()).filter((file) => file !== '');
-          if (files.length === 0) {
-            throw new ActionableError('INVALID_ARGUMENT', 'interact.upload needs at least one file.', {
-              fix: 'Pass at least one absolute file path.',
-            });
-          }
+          const files = validatedUploadFiles;
           const plan = requirePlan(element, uid as string);
           const dispatchContext = await resolveDispatchContext(session, context, plan.frame);
           const outcome = await callOnElement(session, context, plan, RETURN_ELEMENT_BODY);
@@ -671,23 +693,51 @@ export const interactTool = defineTool({
               { fix: 'Retry once; if it persists, take a fresh page.snapshot and retry.' }
             );
           }
-          await session.request('input.setFiles', {
-            context: dispatchContext,
-            element: { sharedId },
-            files,
-          });
-          return ok(action, { uid, files: files.length });
+          try {
+            await session.request('input.setFiles', {
+              context: dispatchContext,
+              element: { sharedId },
+              files,
+            }, { mutation: true });
+          } catch (error) {
+            if (shouldPreserveLifecycleError(error)) {
+              throw error;
+            }
+            const code = 'SESSION_FAILED';
+            throw new ActionableError(
+              code,
+              'The browser could not complete the upload; local paths and file contents are omitted.',
+              {
+                fix: 'Verify the trusted files and browser session before retrying.',
+                ...(error instanceof ActionableError && error.details?.outcome === 'unknown'
+                  ? { details: { outcome: 'unknown' } }
+                  : {}),
+              }
+            );
+          }
+          return ok(action, { uid, fileCount: files.length });
         }
 
         default:
           throw new ActionableError('INVALID_ACTION', `Unknown interact action: ${action}.`);
       }
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
       // Any dispatched action (or failed attempt) may have changed the page:
       // drop the cache entry so the next page.snapshot reflects post-action
       // state. Scrolling keeps document-space bounds valid, so it is exempt.
       if (action !== 'scroll') {
-        runtime.snapshots.invalidate(context);
+        try {
+          runtime.snapshots.invalidate(context);
+        } catch (cleanupError) {
+          if (!shouldPreserveLifecycleError(primaryError)) {
+            throw cleanupError;
+          }
+          // The dispatch outcome is primary; a stale fenced cache must not
+          // replace cancellation or an unknown mutation result.
+        }
       }
     }
   },

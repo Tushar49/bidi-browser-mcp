@@ -1,0 +1,21 @@
+{
+  "executable": "${ZEN_EXE}",
+  "profilePath": ".temp/zen-test/live-profile",
+  "allowedProfileRoots": [".temp/zen-test"],
+  "statePath": ".temp/zen-test/state.json",
+  "host": "127.0.0.1",
+  "port": 9444,
+  "launchArgs": [
+    "-no-remote",
+    "--marionette",
+    "--profile",
+    "{profilePath}",
+    "--remote-debugging-port={port}",
+    "--headless",
+    "--window-size=1400,900"
+  ],
+  "startTimeoutSeconds": 45,
+  "stopTimeoutSeconds": 15,
+  "killTimeoutSeconds": 5,
+  "deleteProfileOnStop": true
+}

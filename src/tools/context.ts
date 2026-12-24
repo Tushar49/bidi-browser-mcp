@@ -79,7 +79,7 @@ export const contextTool = defineTool({
 
     switch (action) {
       case 'list': {
-        const listing = (await session.request('browser.getUserContexts', {})) as {
+        const listing = (await session.request('browser.getUserContexts', {}, { mutation: false })) as {
           userContexts?: { userContext?: unknown }[];
         };
         const ids =
@@ -87,7 +87,7 @@ export const contextTool = defineTool({
             ?.map((entry) => entry.userContext)
             .filter((id): id is string => typeof id === 'string') ?? [];
 
-        const tree = await session.request('browsingContext.getTree', { maxDepth: 1 });
+        const tree = await session.request('browsingContext.getTree', { maxDepth: 1 }, { mutation: false });
         const counts = new Map<string, number>();
         for (const entry of ((tree.contexts as { userContext?: unknown }[] | undefined) ?? [])) {
           const id = typeof entry.userContext === 'string' ? entry.userContext : 'default';
@@ -166,7 +166,7 @@ export const contextTool = defineTool({
         // missing id defaults there instead of failing (Wave 0 small fix).
         const raw = typeof args.userContext === 'string' ? args.userContext.trim() : '';
         const userContext = raw === '' ? 'default' : raw;
-        const tree = await session.request('browsingContext.getTree', { maxDepth: 1 });
+        const tree = await session.request('browsingContext.getTree', { maxDepth: 1 }, { mutation: false });
         const tabs = ((tree.contexts as { context?: unknown; url?: unknown; userContext?: unknown }[] | undefined) ?? [])
           .filter((entry) => entry.userContext === userContext)
           .map((entry) => ({

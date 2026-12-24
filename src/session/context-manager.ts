@@ -1,10 +1,12 @@
 import type {
   BiDiClientLike,
   BiDiEvent,
+  BiDiRequestOptions,
   ContextManagerLike,
   TabInfo,
 } from '../types.js';
 import { ActionableError } from '../utils/errors.js';
+import { throwIfAborted } from '../utils/abort.js';
 
 interface CachedTab {
   readonly context: string;
@@ -18,8 +20,13 @@ interface CachedTab {
  * truth (list() re-reads the tree); events only keep the cache and selection
  * consistent between calls.
  */
+export interface ContextManagerOptions {
+  readonly requestOptions?: BiDiRequestOptions;
+}
+
 export class ContextManager implements ContextManagerLike {
   readonly #client: BiDiClientLike;
+  readonly #requestOptions?: BiDiRequestOptions;
   readonly #tabs = new Map<string, CachedTab>();
   /** Last URL seen in the tree per context, to spot a stale tree after SPA navigation. */
   readonly #lastTreeUrl = new Map<string, string>();
@@ -27,18 +34,28 @@ export class ContextManager implements ContextManagerLike {
   readonly #eventUrl = new Map<string, string>();
   #selected?: string;
 
-  constructor(client: BiDiClientLike) {
+  constructor(client: BiDiClientLike, options: ContextManagerOptions = {}) {
     this.#client = client;
+    this.#requestOptions = options.requestOptions;
+  }
+
+  #withOptions(options?: BiDiRequestOptions): BiDiRequestOptions {
+    return {
+      ...this.#requestOptions,
+      ...options,
+      signal: options?.signal ?? this.#requestOptions?.signal,
+    };
   }
 
   /** Seed the cache from the current tree. Called right after connect. */
-  async sync(): Promise<void> {
-    const tree = await this.#client.request('browsingContext.getTree', { maxDepth: 1 });
+  async sync(options?: BiDiRequestOptions): Promise<void> {
+    const tree = await this.#client.request('browsingContext.getTree', { maxDepth: 1 }, this.#withOptions(options));
     this.#mergeTree(tree);
   }
 
-  async list(): Promise<readonly TabInfo[]> {
-    const tree = await this.#client.request('browsingContext.getTree', { maxDepth: 1 });
+  async list(options?: BiDiRequestOptions): Promise<readonly TabInfo[]> {
+    throwIfAborted(options?.signal);
+    const tree = await this.#client.request('browsingContext.getTree', { maxDepth: 1 }, this.#withOptions(options));
     this.#mergeTree(tree);
 
     const tabs = [...this.#tabs.values()];
@@ -52,7 +69,8 @@ export class ContextManager implements ContextManagerLike {
     }));
   }
 
-  async ensureContext(context?: string): Promise<string> {
+  async ensureContext(context?: string, options?: BiDiRequestOptions): Promise<string> {
+    throwIfAborted(options?.signal);
     if (context !== undefined && context !== '') {
       // The id may be a frame context, which the top-level tree does not
       // list — existence is checked by the browser when the id is used.
@@ -70,8 +88,8 @@ export class ContextManager implements ContextManagerLike {
     return fallback.context;
   }
 
-  async select(context: string): Promise<TabInfo> {
-    const tabs = await this.list();
+  async select(context: string, options?: BiDiRequestOptions): Promise<TabInfo> {
+    const tabs = await this.list(options);
     const tab = tabs.find((candidate) => candidate.context === context);
     if (tab === undefined) {
       throw new ActionableError('TAB_NOT_FOUND', `Unknown context: ${context}.`, {

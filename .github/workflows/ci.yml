@@ -40,6 +40,10 @@ jobs:
       - name: Test
         run: pnpm run test
 
+      - name: Disposable-Zen manager tests (dev branch only)
+        if: github.ref_name == 'dev' || startsWith(github.ref_name, 'dev/') || github.base_ref == 'dev'
+        run: node --test _archive/development/zen_test/zen_test.test.mjs
+
       - name: Verify release metadata
         run: pnpm run verify:release
 

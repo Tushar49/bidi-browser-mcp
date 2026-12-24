@@ -10,6 +10,12 @@ describe('redactProfilePath', () => {
     expect(redactProfilePath('d:\\Users\\Somebody\\.zen')).toBe('~\\.zen');
   });
 
+  it('redacts forward-slash and case-varied Windows home prefixes', () => {
+    expect(redactProfilePath('C:/Users/alice/AppData/Zen')).toBe('~/AppData/Zen');
+    expect(redactProfilePath('c:\\users\\alice\\AppData\\Zen')).toBe('~\\AppData\\Zen');
+    expect(redactProfilePath('C:\\Users\\alice/AppData/Zen')).toBe('~/AppData/Zen');
+  });
+
   it('replaces the posix home prefix with ~', () => {
     expect(redactProfilePath('/home/me/.config/zen')).toBe('~/.config/zen');
     expect(redactProfilePath('/Users/me/Library/Application Support/Zen')).toBe(

@@ -1,8 +1,14 @@
 import type { JsonSchema } from '../types.js';
 import { COMMON_PARAMS, defineTool, requireAction } from './base-tool.js';
-import { ActionableError, toContextError } from '../utils/errors.js';
+import { ActionableError, shouldPreserveLifecycleError, toContextError } from '../utils/errors.js';
+import { abortableSleep, throwIfAborted } from '../utils/abort.js';
 import { unwrapBiDiValue } from '../utils/bidi-value.js';
 import { ok } from '../utils/result.js';
+import {
+  conditionFunctionDeclaration,
+  isConditionResultTruthy,
+  parseWaitCondition,
+} from './script-conditions.js';
 
 const ACTIONS = ['evaluate', 'waitFor'] as const;
 
@@ -13,12 +19,37 @@ const INPUT_SCHEMA: JsonSchema = {
       type: 'string',
       enum: [...ACTIONS],
       description:
-        'evaluate: run a JS expression on the page (credential-unsafe, gated by BIDI_ALLOW_SCRIPT_EVAL); waitFor: poll an expression until it is truthy (safe default)',
+        'evaluate: run gated JavaScript; waitFor: poll a constrained selector/text/URL condition or a gated expression',
     },
     expression: {
       type: 'string',
+      minLength: 1,
       description:
-        'JavaScript source. evaluate: an expression; waitFor: a condition that returns a truthy value.',
+        'JavaScript source for evaluate or waitFor. Always requires BIDI_ALLOW_SCRIPT_EVAL=1.',
+    },
+    selector: {
+      type: 'string',
+      minLength: 1,
+      description: 'CSS selector for an ungated waitFor condition.',
+    },
+    text: {
+      type: 'string',
+      minLength: 1,
+      description: 'Text substring for an ungated waitFor condition; only a boolean is returned.',
+    },
+    urlPattern: {
+      type: 'string',
+      minLength: 1,
+      description: 'Case-sensitive URL substring for an ungated waitFor condition.',
+    },
+    state: {
+      type: 'string',
+      enum: ['attached', 'visible', 'hidden'],
+      description: 'Selector state. Default visible; requires selector.',
+    },
+    present: {
+      type: 'boolean',
+      description: 'Whether text must be present. Default true; requires text.',
     },
     context: COMMON_PARAMS.context,
     timeout: {
@@ -26,8 +57,75 @@ const INPUT_SCHEMA: JsonSchema = {
       description: 'waitFor deadline in milliseconds. Default 10000, capped at 120000.',
     },
   },
-  required: ['action', 'expression'],
+  required: ['action'],
   additionalProperties: false,
+  oneOf: [
+    {
+      properties: { action: { const: 'evaluate' } },
+      required: ['action', 'expression'],
+      not: {
+        anyOf: [
+          { required: ['selector'] },
+          { required: ['text'] },
+          { required: ['urlPattern'] },
+        ],
+      },
+    },
+    {
+      properties: { action: { const: 'waitFor' } },
+      required: ['action', 'expression'],
+      not: {
+        anyOf: [
+          { required: ['selector'] },
+          { required: ['text'] },
+          { required: ['urlPattern'] },
+        ],
+      },
+    },
+    {
+      properties: { action: { const: 'waitFor' } },
+      required: ['action', 'selector'],
+      not: {
+        anyOf: [
+          { required: ['expression'] },
+          { required: ['text'] },
+          { required: ['urlPattern'] },
+        ],
+      },
+    },
+    {
+      properties: { action: { const: 'waitFor' } },
+      required: ['action', 'text'],
+      not: {
+        anyOf: [
+          { required: ['expression'] },
+          { required: ['selector'] },
+          { required: ['urlPattern'] },
+        ],
+      },
+    },
+    {
+      properties: { action: { const: 'waitFor' } },
+      required: ['action', 'urlPattern'],
+      not: {
+        anyOf: [
+          { required: ['expression'] },
+          { required: ['selector'] },
+          { required: ['text'] },
+        ],
+      },
+    },
+  ],
+  allOf: [
+    {
+      if: { required: ['state'] },
+      then: { required: ['selector'] },
+    },
+    {
+      if: { required: ['present'] },
+      then: { required: ['text'] },
+    },
+  ],
 };
 
 const OUTPUT_SCHEMA: JsonSchema = {
@@ -56,26 +154,20 @@ const OUTPUT_SCHEMA: JsonSchema = {
 const WAIT_POLL_INTERVAL_MS = 250;
 const WAIT_MAX_MS = 120_000;
 
-function wrapCondition(expression: string): string {
-  // A syntax error in the condition surfaces on the first call, not silently
-  // as "never true".
-  return `() => { try { return (${expression}); } catch (e) { return { __error: String(e && e.message) }; } }`;
-}
-
 export const scriptTool = defineTool({
   name: 'script',
   title: 'Script',
   description:
-    'Run JavaScript in the page: evaluate (gated, credential-unsafe) or waitFor (safe polling wait). Tool-internal scripts used by other tools need no flag.',
+    'Run gated JavaScript, or wait for constrained selector/text/URL conditions without the script gate. Arbitrary waitFor expressions require BIDI_ALLOW_SCRIPT_EVAL. Tool-internal scripts used by other tools need no flag.',
   toolset: 'core',
   actions: ACTIONS,
   inputSchema: INPUT_SCHEMA,
   outputSchema: OUTPUT_SCHEMA,
   annotations: {
-    readOnlyHint: true,
+    readOnlyHint: false,
     destructiveHint: true,
-    idempotentHint: true,
-    openWorldHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
   },
   handler: async (args, ctx) => {
     const action = requireAction(args, 'script', ACTIONS);
@@ -88,20 +180,23 @@ export const scriptTool = defineTool({
     }
 
     const expression = typeof args.expression === 'string' ? args.expression : undefined;
-    if (expression === undefined || expression.trim() === '') {
-      throw new ActionableError('INVALID_ARGUMENT', `script.${action} requires expression.`, {
+    if (action === 'evaluate' && (expression === undefined || expression.trim() === '')) {
+      throw new ActionableError('INVALID_ARGUMENT', 'script.evaluate requires expression.', {
         fix: 'Pass the JavaScript source as expression.',
       });
     }
 
-    if (action === 'evaluate' && !ctx.config.allowScriptEval) {
-      // The tool stays visible (decisions §2): the agent can discover it and
-      // the error names the exact flag to ask for.
+    const condition = action === 'waitFor' ? parseWaitCondition(args) : undefined;
+    const needsScriptGate =
+      action === 'evaluate' || (action === 'waitFor' && condition?.kind === 'expression');
+    if (needsScriptGate && !ctx.config.allowScriptEval) {
+      // Reject before context resolution or any other BiDi command: a boolean
+      // result does not make arbitrary credential-reading JavaScript safe.
       throw new ActionableError(
         'UNSUPPORTED',
-        'script.evaluate is gated by BIDI_ALLOW_SCRIPT_EVAL: it can read credentials and needs explicit opt-in.',
+        `script.${action} with arbitrary JavaScript is gated by BIDI_ALLOW_SCRIPT_EVAL.`,
         {
-          fix: 'Set BIDI_ALLOW_SCRIPT_EVAL=1 in the server environment and reconnect. Use script.waitFor for condition waits.',
+          fix: 'Set BIDI_ALLOW_SCRIPT_EVAL=1, or use a selector, text, or urlPattern waitFor condition.',
         }
       );
     }
@@ -115,9 +210,13 @@ export const scriptTool = defineTool({
         expression,
         awaitPromise: true,
         target: { context },
-      });
+      }, { signal: ctx.signal, mutation: true });
       const value = unwrapBiDiValue(result.result);
       return ok(action, { context, value });
+    }
+
+    if (condition === undefined) {
+      throw new ActionableError('INTERNAL_ERROR', 'script.waitFor condition was not parsed.');
     }
 
     // waitFor: poll the condition with short calls so no single command
@@ -129,14 +228,21 @@ export const scriptTool = defineTool({
     const started = Date.now();
     let last: unknown = null;
     for (;;) {
+      throwIfAborted(ctx.signal, { method: 'script.callFunction' });
       let result: Record<string, unknown>;
       try {
         result = await session.request('script.callFunction', {
-          functionDeclaration: wrapCondition(expression),
+          functionDeclaration: conditionFunctionDeclaration(condition),
           awaitPromise: true,
           target: { context },
+        }, {
+          signal: ctx.signal,
+          mutation: condition.kind === 'expression',
         });
       } catch (error) {
+        if (shouldPreserveLifecycleError(error)) {
+          throw error;
+        }
         // A condition that cannot even run (syntax error) is permanent —
         // surface it instead of polling a falsy deadline.
         const cause = toContextError(error);
@@ -178,10 +284,14 @@ export const scriptTool = defineTool({
           fix: 'Fix the expression; it must be valid JavaScript in the page context.',
         });
       }
-      if (value === undefined || value === null || value === false) {
+      if (!isConditionResultTruthy(raw)) {
         last = value;
       } else {
-        return ok(action, { context, value, waitedMs: Date.now() - started });
+        return ok(action, {
+          context,
+          value: condition.kind === 'expression' ? value : true,
+          waitedMs: Date.now() - started,
+        });
       }
       if (Date.now() - started >= deadline) {
         throw new ActionableError('TIMEOUT', `script.waitFor condition stayed falsy for ${deadline}ms.`, {
@@ -189,7 +299,7 @@ export const scriptTool = defineTool({
           details: { last, waitedMs: Date.now() - started },
         });
       }
-      await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_INTERVAL_MS));
+      await abortableSleep(WAIT_POLL_INTERVAL_MS, ctx.signal);
     }
   },
 });

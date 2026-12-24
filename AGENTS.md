@@ -1,6 +1,6 @@
 # bidi-browser-mcp — AGENTS.md
 
-**Branches:** main (public) · dev (working) · **Version:** 0.1.8
+**Branches:** main (public) · dev (working) · **Version:** 0.2.1
 Contributor + agent guide for this repo — identical file on both branches.
 Short on purpose — details live in CONTRIBUTING.md (workflow), README.md
 (product), CHANGELOG.md (history).
@@ -13,10 +13,11 @@ WebSocket (`ws://127.0.0.1:9222/session`). Modular TypeScript, two runtime deps
 only (`ws`, `@modelcontextprotocol/sdk`). No browser launch, no driver binary,
 no Puppeteer/Playwright.
 
-Status: v0.1.9 — the first public npm release. The stdio server boots and
-exposes `ping`, `browser`, `tabs`, `page` (snapshot/content), `console`,
-`observe`, `context` (containers), `spaces` (Zen), and `cleanup`. Socket drops
-clear session state honestly and the next connect recovers. Chromium is
+Status: v0.2.1 — safety/lifecycle release. The stdio server exposes `ping`,
+`browser`, `tabs`, `page`, `interact`, `console`, `observe`, `context`,
+`spaces`, `cleanup`, `script`, and opt-in `network`. Socket drops clear session
+state honestly; there is no automatic recovery or mutation replay. Exact
+per-session records support the standalone operator recovery CLI. Chromium is
 supported without chromedriver: the optional `chromium-bidi` mapper runs in
 this process and translates BiDi↔CDP (see `docs/chromium-mapper.md`), with
 Firefox-only tools gated by `UNSUPPORTED`.
@@ -31,12 +32,12 @@ Firefox-only tools gated by `UNSUPPORTED`.
 │   ├── index.ts               # public API: createServer(), VERSION — no side effects
 │   ├── config.ts              # only env reader (BIDI_*)
 │   ├── types.ts               # shared contracts
-│   ├── connection/            # BiDi client, discovery, events, health [health planned]
+│   ├── connection/            # BiDi client, discovery, event/network projection, Chromium mapper
 │   ├── profile/               # containers.json + Zen session store (read-only)
-│   ├── session/               # single-session manager, context manager
+│   ├── session/               # transition manager, leases, contexts, per-session recovery store
 │   ├── snapshot/              # DOM snapshot, cache, resolver, optimizer
-│   ├── tools/                 # base-tool, registry, ping, browser, tabs, page, console, observe, cleanup
-│   ├── utils/                 # errors, result, assert (shared helpers)
+│   ├── tools/                 # defineTool registry, browser/page/interact/network/upload policy, other tools
+│   ├── utils/                 # errors, result, abort, redaction, argument guards
 │   └── __tests__/             # unit + mocks; integration/benchmark opt-in
 ├── scripts/                   # postbuild chmod, release + tarball checks
 ├── server.json                # MCP Registry metadata (never packed into npm)
@@ -53,13 +54,14 @@ holds protocol/browser research.
 
 | Constraint | Consequence |
 |---|---|
-| Firefox allows **one BiDi session** | session-manager reuses it; a second `session.new` returns `BIDI_SESSION_BUSY`, never a retry loop |
+| Firefox allows **one BiDi session** | session-manager reuses its owned session; another process gets `SESSION_BUSY`, never a retry loop |
 | **No in-browser Remote Agent toggle** | only `--remote-debugging-port`; process discovery is read-only and never relaunches |
 | **No accessibility tree** | snapshots use `script.evaluate` + JS DOM traversal; `locateNodes` is a resolver only |
 | **No click/type command** | resolve coordinates via script, then `input.performActions` |
 | `setViewport` is in **browsingContext** | not in `emulation`; emulation has geo/locale/orientation/timezone/UA/offline |
 | **Debugger/profiler exist** | `moz:debugging` 153+, `moz:profiler` 154+; opt-in `devtools` toolset, not core |
-| Output modes are env-driven | `BIDI_OUTPUT_MODE=full|inline` (`file` is rejected — not implemented), `BIDI_MAX_INLINE_LEN`; `BIDI_TEMP_DIR` is parsed but unused until the file mode lands |
+| Output modes are env-driven | `BIDI_OUTPUT_MODE=full|inline` (`file` is rejected), `BIDI_MAX_INLINE_LEN`; `BIDI_TEMP_DIR` stores exact per-session recovery records |
+| Sensitive output and uploads are independent | `BIDI_ALLOW_SENSITIVE_OUTPUT` bounds raw network params; `BIDI_ALLOW_UPLOAD=1` plus `BIDI_UPLOAD_ROOTS` permits loopback-only realpath uploads |
 | **One session per server process** | two MCP server processes cannot share it; broker is future work |
 
 ## Where to look
@@ -67,7 +69,7 @@ holds protocol/browser research.
 | Task | Location |
 |---|---|
 | Add/change a tool | `src/tools/<name>.ts` + `registry.ts`, follow `base-tool.ts` (`defineTool`) |
-| Change connection/reconnect | `src/connection/{bidi-client,health-monitor,browser-discovery}.ts` |
+| Change connection/reconnect | `src/connection/{bidi-client,browser-discovery}.ts` + `src/session/session-manager.ts` |
 | Change Chromium bridging | `src/connection/chromium-mapper.ts` + `docs/chromium-mapper.md` |
 | Change event buffering/subscription | `src/connection/event-pipeline.ts` |
 | Read containers/spaces profile data | `src/profile/profile-store.ts` |
@@ -85,7 +87,7 @@ pnpm setup               # install + build + test + verify + smoke probe
 pnpm build              # tsc → dist/ + chmod bin on Unix
 pnpm typecheck          # tsc --noEmit (run before every commit — zero errors)
 pnpm lint               # alias of typecheck
-pnpm test               # unit (vitest)
+pnpm test               # Vitest + disposable promotion fixtures (node:test)
 pnpm smoke              # zero-config Firefox/Zen BiDi probe
 pnpm detect             # show Firefox-family processes and Remote Agent port
 pnpm test:integration   # needs a real Firefox — local/dev only, not CI
@@ -165,29 +167,46 @@ Never:
 
 ## Live browser testing
 
-Any test that needs a real Firefox/Zen endpoint uses the throwaway instance,
-never the user's live browser. It is launched and closed within the same task:
-no browser process or profile may outlive the task that started it.
+Any test that needs a real Firefox/Zen endpoint uses the shared disposable
+manager in `_archive/development/zen_test/`, never the user's live browser. The
+manager owns launch/status/restart/stop/kill/cleanup, launch arguments live in
+`config.json`, and no browser process or profile may outlive the task that
+started it. The `.ps1` file is the canonical engine; `.mjs` and `.py` are thin
+wrappers with identical actions and exit codes.
 
 ```powershell
-# Start the disposable instance (idempotent: prints the ws:// URL if up).
-pwsh -File _archive/development/launch_zen.ps1 -Start
+$env:ZEN_EXE = 'C:\path\to\zen.exe'  # local environment only, never committed
 
-# …run the live checks against ws://127.0.0.1:9444/session…
+# Validate config, launch with ownership checks, and inspect status.
+node _archive/development/zen_test/zen_test.mjs validate
+node _archive/development/zen_test/zen_test.mjs launch
+node _archive/development/zen_test/zen_test.mjs status
 
-# Stop it and remove the disposable profile (default path only).
-pwsh -File _archive/development/launch_zen.ps1 -Stop
+# …run live checks against ws://127.0.0.1:9444/session…
+
+# Stop and remove the allowed disposable profile.
+node _archive/development/zen_test/zen_test.mjs stop
 ```
 
-- `-Start` and `-Stop` are mandatory one-of; passing both (or both with the
-  profile running) stops the instance.
-- `-Path` overrides the profile (default: `D:/development/temp/browser-data/Zen/live-profile`);
-  a custom path outside that root is never deleted.
-- Stop matches processes by that profile path in the command line, so the
-  user's real Zen and any other instance are never closed or restarted.
-- The same lifecycle is expected from live-check scripts: connect, run,
-  `session.end`, close — an abrupt crash leaves a phantom BiDi session that
-  only a browser restart clears.
+- `restart`, `kill`, and `cleanup` are available through the same three entry
+  points; use `pwsh -File _archive/development/zen_test/zen_test.ps1 -Action <action>`
+  or `python _archive/development/zen_test/zen_test.py <action>` if preferred.
+- Before any MCP/WebSocket connection, launch/status must prove exactly one
+  listener-owning `zen.exe` PID whose command line contains the configured
+  disposable profile. TCP reachability alone is not ownership evidence.
+- Stop/kill matches current processes by exact profile path and recorded state;
+  the user's real Zen and unrelated instances are never closed or restarted.
+- Only a profile strictly beneath an allowed root is deleted. Custom/outside or
+  ambiguous paths fail closed and are preserved.
+- `_archive/development/launch_zen.ps1` remains a compatibility shim for
+  `-Start`/`-Stop`, `-Path`, and `-Port`; it contains no lifecycle engine.
+- Every browser-observable 0.2.1 task adds a managed-Zen acceptance check in
+  addition to hermetic tests. CI stays hermetic; live tests are local/opt-in.
+- Live-check scripts connect, run, send `session.end`, and close in `finally`.
+  An abrupt crash can leave a phantom BiDi session. The operator CLI recovers
+  only sessions with a dedicated `/session/<id>` socket; BiDi-only orphans on
+  the tested Zen path return `UNSUPPORTED` with the record preserved, and only
+  an operator-controlled disposable-browser restart can then free the slot.
 
 ## Packaging rules
 
@@ -229,7 +248,7 @@ it is intentionally not shipped to npm.
   `git checkout main && git pull` →
   `git merge --no-ff --no-commit origin/dev` →
   sync `.gitignore` from `.main.gitignore` when it changed →
-  `git rm -r -f _archive .research .githooks .main.gitignore` →
+  `node scripts/strip-dev-only.mjs` →
   verify `git status` shows no strays →
   commit `Merge dev → main: <version>`.
   `.gitignore` alone never blocks a merge (it only affects untracked files) —

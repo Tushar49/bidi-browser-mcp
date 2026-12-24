@@ -4,7 +4,7 @@ import type { SessionStatus } from '../types.js';
  * Home-directory prefixes worth hiding in tool output: the OS username is
  * embedded in the path, and every tool answer is sent to the agent provider.
  */
-const HOME_PREFIXES = [/^[A-Za-z]:\\Users\\[^\\/]+/, /^\/(?:home|Users)\/[^/]+/];
+const HOME_PREFIXES = [/^[A-Za-z]:[\\/]+Users[\\/]+[^\\/]+/i, /^\/(?:home|Users)\/[^/]+/];
 
 /**
  * Replace the user-specific prefix of a profile path with `~` while keeping

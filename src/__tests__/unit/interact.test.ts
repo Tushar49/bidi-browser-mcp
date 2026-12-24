@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { loadConfig } from '../../config.js';
 import { SessionManager } from '../../session/session-manager.js';
 import { interactTool } from '../../tools/interact.js';
 import type { ElementInfo, PageSnapshot, ServerContext } from '../../types.js';
 import { MockBiDiServer } from '../mocks/bidi-server.js';
+import { fail, toToolResult } from '../../utils/result.js';
+import { ActionableError } from '../../utils/errors.js';
 
 const ELEMENT: ElementInfo = {
   uid: 'e1',
@@ -105,12 +109,17 @@ function routeCallFunction(server: MockBiDiServer, probe: ProbeConfig = {}): voi
 describe('interact tool (live session via mock)', () => {
   let server: MockBiDiServer | undefined;
   let ctx: ServerContext | undefined;
+  let uploadRoot: string | undefined;
 
   afterEach(async () => {
-    await ctx?.session?.disconnect();
+    await ctx?.session?.disconnect().catch(() => undefined);
     await server?.stop();
     server = undefined;
     ctx = undefined;
+    if (uploadRoot !== undefined) {
+      rmSync(uploadRoot, { recursive: true, force: true });
+      uploadRoot = undefined;
+    }
   });
 
   it('clicks the element center after verification and drops the cache', async () => {
@@ -192,31 +201,50 @@ describe('interact tool (live session via mock)', () => {
     expect(server.requests.filter((r) => r.method === 'script.callFunction')).toHaveLength(0);
   });
 
-  it('types per character and echoes the value read back from the element', async () => {
+  it('types a password and returns only its final effective length', async () => {
     server = new MockBiDiServer();
-    routeCallFunction(server, { readValue: { value: 'typed!' } });
+    routeCallFunction(server, { readValue: { value: 'old-secretnew-secret', length: 20, empty: false } });
     ctx = await makeContext(server);
 
-    const result = await interactTool.handler({ action: 'type', uid: 'e1', value: 'hi' }, ctx);
-    expect(result.data).toMatchObject({ uid: 'e1', value: 'typed!' });
+    const result = await interactTool.handler({ action: 'type', uid: 'e1', value: 'new-secret' }, ctx);
+    expect(result.data).toEqual({ uid: 'e1', valueLength: 20 });
+    const mcp = toToolResult(result, 10_000, 'full');
+    const output = JSON.stringify(mcp);
+    expect(output).not.toContain('old-secret');
+    expect(output).not.toContain('new-secret');
+    expect(output).not.toContain('"value":');
 
     const perform = server.requests.find((r) => r.method === 'input.performActions');
     const keyActions = (perform?.params?.actions as { type: string; actions: { type: string; value: string }[] }[])[0];
-    expect(keyActions.actions.map((a) => `${a.type}:${a.value}`)).toEqual([
-      'keyDown:h', 'keyUp:h', 'keyDown:i', 'keyUp:i',
-    ]);
+    expect(keyActions.actions).toHaveLength(20);
   });
 
-  it('clears via click + select-all + one Backspace', async () => {
+  it('returns only length for a contenteditable without echoing its text', async () => {
+    server = new MockBiDiServer();
+    routeCallFunction(server, { readValue: { value: 'editable-secret', length: 15, empty: false } });
+    ctx = await makeContext(server);
+
+    const result = await interactTool.handler({ action: 'type', uid: 'e1', value: 'x' }, ctx);
+    expect(result.data).toEqual({ uid: 'e1', valueLength: 15 });
+    const output = JSON.stringify(toToolResult(result, 10_000, 'full'));
+    expect(output).not.toContain('editable-secret');
+    expect(output).not.toContain('"value":');
+  });
+
+  it('clears a password and returns only its empty state', async () => {
     server = new MockBiDiServer();
     routeCallFunction(server, {
       clickProbe: { rect: [10, 20, 100, 40], coverer: null, crossing: null, hasHit: true },
-      readValue: { value: '' },
+      readValue: { value: '', length: 0, empty: true },
     });
     ctx = await makeContext(server);
 
     const result = await interactTool.handler({ action: 'clear', uid: 'e1' }, ctx);
-    expect(result.data).toMatchObject({ uid: 'e1', value: '', cleared: true });
+    expect(result.data).toEqual({ uid: 'e1', cleared: true });
+    const output = JSON.stringify(toToolResult(result, 10_000, 'full'));
+    expect(output).not.toContain('old-secret');
+    expect(output).not.toContain('new-secret');
+    expect(output).not.toContain('"value":');
 
     const performs = server.requests.filter((r) => r.method === 'input.performActions');
     // One pointer click + one Backspace key dispatch.
@@ -322,9 +350,16 @@ describe('interact tool (live session via mock)', () => {
       result: serialized({ x: 0, y: 600 }),
     }));
     ctx = await makeContext(server);
+    let scrollMutation: boolean | undefined;
+    const originalRequest = ctx.session!.request.bind(ctx.session);
+    ctx.session!.request = async (method, params, options) => {
+      if (method === 'script.evaluate') scrollMutation = options?.mutation;
+      return originalRequest(method, params, options);
+    };
 
     const result = await interactTool.handler({ action: 'scroll', direction: 'down' }, ctx);
     expect(result.data).toMatchObject({ direction: 'down', x: 0, y: 600 });
+    expect(scrollMutation).toBe(false);
 
     const perform = server.requests.find((r) => r.method === 'input.performActions');
     const wheel = (perform?.params?.actions as { type: string; actions: { type: string; deltaY?: number }[] }[])[0];
@@ -335,22 +370,166 @@ describe('interact tool (live session via mock)', () => {
     expect(ctx.session?.runtime?.snapshots.get('mock-context')).toBeDefined();
   });
 
-  it('uploads through input.setFiles and reports the file count', async () => {
+  it('rejects disabled, empty-root, invalid-file, and non-loopback uploads with zero browser commands', async () => {
+    const cases: { config: Record<string, string>; code: string; nonLoopback?: boolean }[] = [
+      { config: {}, code: 'UNSUPPORTED' },
+      { config: { BIDI_ALLOW_UPLOAD: '1' }, code: 'UNSUPPORTED' },
+      { config: { BIDI_ALLOW_UPLOAD: '1', BIDI_UPLOAD_ROOTS: '.' }, code: 'INVALID_ARGUMENT' },
+      {
+        config: { BIDI_ALLOW_UPLOAD: '1', BIDI_UPLOAD_ROOTS: '.', BIDI_ALLOW_REMOTE: '1' },
+        code: 'UNSUPPORTED',
+        nonLoopback: true,
+      },
+    ];
+    for (const testCase of cases) {
+      await ctx?.session?.disconnect().catch(() => undefined);
+      await server?.stop();
+      server = new MockBiDiServer();
+      routeCallFunction(server, { element: { sharedId: 'shared-1', handle: 'h-1' } });
+      ctx = await makeContext(server, testCase.config);
+      if (testCase.nonLoopback === true) {
+        Object.defineProperty(ctx.session, 'isLoopbackConnection', { value: () => false });
+      }
+      const before = server.requests.length;
+
+      let failure: unknown;
+      try {
+        await interactTool.handler({
+          action: 'upload', uid: 'e1', value: 'C:/outside/secret.txt', confirm: true,
+        }, ctx);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toMatchObject({ code: testCase.code });
+      expect(server.requests).toHaveLength(before);
+      expect(JSON.stringify(fail('upload', failure))).not.toContain('C:/outside/secret.txt');
+    }
+  });
+
+  it('uploads only a validated real path and returns fileCount without local data', async () => {
+    mkdirSync(resolve('.temp'), { recursive: true });
+    uploadRoot = mkdtempSync(join(resolve('.temp'), 'interact-upload-'));
+    const file = join(uploadRoot, 'trusted.txt');
+    writeFileSync(file, 'upload-content-sentinel');
     server = new MockBiDiServer();
     routeCallFunction(server, { element: { sharedId: 'shared-1', handle: 'h-1' } });
     server.on('input.setFiles', () => ({}));
-    ctx = await makeContext(server);
+    ctx = await makeContext(server, {
+      BIDI_ALLOW_UPLOAD: '1',
+      BIDI_UPLOAD_ROOTS: uploadRoot,
+    });
 
-    const result = await interactTool.handler(
-      { action: 'upload', uid: 'e1', value: 'C:/pics/a.png, C:/pics/b.png' },
-      ctx
-    );
-    expect(result.data).toMatchObject({ uid: 'e1', files: 2 });
+    const result = await interactTool.handler({ action: 'upload', uid: 'e1', value: file }, ctx);
+    expect(result.data).toEqual({ uid: 'e1', fileCount: 1 });
+    const output = JSON.stringify(toToolResult(result, 10_000, 'full'));
+    expect(output).not.toContain(file);
+    expect(output).not.toContain(uploadRoot);
+    expect(output).not.toContain('upload-content-sentinel');
 
-    const setFiles = server.requests.find((r) => r.method === 'input.setFiles');
+    const setFiles = server.requests.find((request) => request.method === 'input.setFiles');
     expect(setFiles?.params).toMatchObject({
       element: { sharedId: 'shared-1' },
-      files: ['C:/pics/a.png', 'C:/pics/b.png'],
+      files: [realpathSync(file)],
     });
+  });
+
+  it('sanitizes browser upload errors in both output channels', async () => {
+    mkdirSync(resolve('.temp'), { recursive: true });
+    uploadRoot = mkdtempSync(join(resolve('.temp'), 'interact-upload-'));
+    const file = join(uploadRoot, 'trusted.txt');
+    writeFileSync(file, 'upload-content-sentinel');
+    server = new MockBiDiServer();
+    routeCallFunction(server, { element: { sharedId: 'shared-1', handle: 'h-1' } });
+    server.on('input.setFiles', () => {
+      throw new Error(`browser rejected ${file} containing upload-content-sentinel`);
+    });
+    ctx = await makeContext(server, {
+      BIDI_ALLOW_UPLOAD: '1',
+      BIDI_UPLOAD_ROOTS: uploadRoot,
+    });
+
+    let failure: unknown;
+    try {
+      await interactTool.handler({ action: 'upload', uid: 'e1', value: file }, ctx);
+    } catch (error) {
+      failure = error;
+    }
+    const output = JSON.stringify(toToolResult(fail('upload', failure), 10_000, 'full'));
+    expect(output).not.toContain(file);
+    expect(output).not.toContain(uploadRoot);
+    expect(output).not.toContain('upload-content-sentinel');
+  });
+
+  it('preserves lifecycle error identity and details in both output channels', async () => {
+    mkdirSync(resolve('.temp'), { recursive: true });
+    uploadRoot = mkdtempSync(join(resolve('.temp'), 'interact-upload-'));
+    const file = join(uploadRoot, 'trusted.txt');
+    writeFileSync(file, 'upload-content-sentinel');
+    const lifecycle = new ActionableError('STALE_SESSION', 'Upload session changed.', {
+      details: {
+        expectedEpoch: 2,
+        currentEpoch: 3,
+        method: 'input.setFiles',
+        outcome: 'unknown',
+      },
+    });
+    server = new MockBiDiServer();
+    routeCallFunction(server, { element: { sharedId: 'shared-1', handle: 'h-1' } });
+    ctx = await makeContext(server, {
+      BIDI_ALLOW_UPLOAD: '1',
+      BIDI_UPLOAD_ROOTS: uploadRoot,
+    });
+    const originalRequest = ctx.session!.request.bind(ctx.session);
+    ctx.session!.request = async (method, params, options) => {
+      if (method === 'input.setFiles') throw lifecycle;
+      return originalRequest(method, params, options);
+    };
+
+    let failure: unknown;
+    try {
+      await interactTool.handler({ action: 'upload', uid: 'e1', value: file }, ctx);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBe(lifecycle);
+    const output = toToolResult(fail('upload', failure), 10_000, 'full');
+    expect(output.structuredContent).toMatchObject({
+      error: {
+        code: 'STALE_SESSION',
+        details: {
+          expectedEpoch: 2,
+          currentEpoch: 3,
+          method: 'input.setFiles',
+          outcome: 'unknown',
+        },
+      },
+    });
+    expect(output.content[0].type === 'text' ? output.content[0].text : '').toContain('expectedEpoch');
+  });
+
+  it('preserves an uncertain upload outcome without exposing the path', async () => {
+    mkdirSync(resolve('.temp'), { recursive: true });
+    uploadRoot = mkdtempSync(join(resolve('.temp'), 'interact-upload-'));
+    const file = join(uploadRoot, 'trusted.txt');
+    writeFileSync(file, 'upload-content-sentinel');
+    server = new MockBiDiServer();
+    routeCallFunction(server, { element: { sharedId: 'shared-1', handle: 'h-1' } });
+    server.on('input.setFiles', () => new Promise<Record<string, unknown>>(() => {}));
+    ctx = await makeContext(server, {
+      BIDI_ALLOW_UPLOAD: '1',
+      BIDI_UPLOAD_ROOTS: uploadRoot,
+      BIDI_TIMEOUT: '25',
+    });
+
+    let failure: unknown;
+    try {
+      await interactTool.handler({ action: 'upload', uid: 'e1', value: file }, ctx);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({ details: { outcome: 'unknown' } });
+    const output = JSON.stringify(toToolResult(fail('upload', failure), 10_000, 'full'));
+    expect(output).not.toContain(file);
+    expect(output).not.toContain('upload-content-sentinel');
   });
 });

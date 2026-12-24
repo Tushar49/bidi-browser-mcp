@@ -1,8 +1,17 @@
 # Post-0.1.9 Roadmap
 
-Status: live plan (2026-10-27). Supersedes the version mapping in
-`revised-roadmap-2026-10-23.md` and the `release-plan-v0.2.0.md` tool list.
-Those files stay as history; this one is the current commitment.
+Status: live plan (2026-10-27), updated for 0.2.1 (2026-12-18). Supersedes the
+version mapping in `revised-roadmap-2026-10-23.md` and the
+`release-plan-v0.2.0.md` tool list. Those files stay as history; this one is the
+current commitment.
+
+**0.2.1 addendum:** safety/lifecycle behavior supersedes earlier sketches where
+they conflict. Type/clear/upload results no longer echo values or paths;
+network events are projected before buffering; sensitive output and trusted
+uploads use independent gates; recovery is a standalone exact-record CLI with
+no automatic in-process recovery or mutation replay. Chromium uses the adopted
+in-process mapper, never ChromeDriver. Live Chromium was not rerun for 0.2.1;
+the hermetic mapper matrix and managed-Zen acceptance are the current evidence.
 
 ## Reality check
 

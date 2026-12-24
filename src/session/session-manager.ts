@@ -1,41 +1,38 @@
 import { BiDiClient } from '../connection/bidi-client.js';
-import { openChromiumMapperSocket } from '../connection/chromium-mapper.js';
-import {
-  discoverBrowsers,
-  endpointAllowed,
-} from '../connection/browser-discovery.js';
+import { openChromiumMapperSocket, type BiDiSocket } from '../connection/chromium-mapper.js';
+import { discoverBrowsers, isLoopbackEndpoint } from '../connection/browser-discovery.js';
 import { EventPipeline, NETWORK_SUBSCRIBED_EVENTS } from '../connection/event-pipeline.js';
 import { ContextManager } from './context-manager.js';
 import { SnapshotCache } from '../snapshot/cache.js';
+import { EpochSessionLease } from './session-lease.js';
+import {
+  deleteRecoveryRecordIfMatch,
+  persistRecoveryRecord,
+} from './recovery-store.js';
 import { resolveElement } from '../snapshot/element-resolver.js';
 import { verifyElementRef } from '../snapshot/uid-verify.js';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 import type {
+  BiDiClientLike,
+  BiDiRequestOptions,
   Config,
   ConnectionRuntimeLike,
   DiscoveryCandidate,
   ElementInfo,
   PageSnapshot,
+  SessionLease,
   SessionManagerLike,
   SessionStatus,
 } from '../types.js';
-import { ActionableError, formatError } from '../utils/errors.js';
+import { ActionableError, formatError, shouldPreserveLifecycleError } from '../utils/errors.js';
+import { abortableSleep, linkedAbortSignals, throwIfAborted } from '../utils/abort.js';
 import {
   fingerprintHttpPort,
   isFirefoxAgentFingerprint,
   probeBiDiHandshake,
 } from '../connection/protocol-probe.js';
 import { connect as tcpConnect } from 'node:net';
-
-interface PersistedSession {
-  sessionId: string;
-  endpoint: string;
-}
-
-/** Disk record so a later process can end a session this one left behind. */
-const LAST_SESSION_FILE = 'last-bidi-session.json';
 
 /** Port from a ws endpoint path (`ws://127.0.0.1:9444/…` → '9444'). */
 function portOf(endpoint: string): string | undefined {
@@ -156,13 +153,11 @@ async function enrichCandidate(
 
   const handshake = await probeBiDiHandshake(candidate.endpoint, PROBE_TIMEOUT_MS);
   if (handshake.ok && handshake.ready !== false) {
-    // The handshake also proves the family for the speculative port-probe
-    // source: an endpoint that answers BiDi is a Firefox Remote Agent.
+    // A BiDi-shaped reply proves protocol support, not browser family.
     return {
       ...withPort,
       reachable: true,
       connectable: true,
-      browserFamily: candidate.browserFamily ?? 'firefox',
     };
   }
   return {
@@ -234,6 +229,10 @@ export function normalizeChromiumCapabilities(
 export interface SessionManagerOptions {
   readonly config: Config;
   readonly serverVersion: string;
+  /** Test-only discovery injection; production uses discoverBrowsers. */
+  readonly discover?: (config: Config) => Promise<readonly DiscoveryCandidate[]>;
+  /** Optional transport opener used by lifecycle tests and the Chromium mapper. */
+  readonly openSocket?: (signal?: AbortSignal) => Promise<BiDiSocket>;
 }
 
 /**
@@ -243,11 +242,22 @@ export interface SessionManagerOptions {
 export class SessionManager implements SessionManagerLike {
   readonly #config: Config;
   readonly #serverVersion: string;
+  readonly #discover: (config: Config) => Promise<readonly DiscoveryCandidate[]>;
+  readonly #openSocket?: (signal?: AbortSignal) => Promise<BiDiSocket>;
+  readonly #shutdownController = new AbortController();
+  #shuttingDown = false;
+  #shutdownPromise?: Promise<{ outcome: 'ended' | 'unknown' }>;
+  #shutdownDeadline?: number;
+  #connectingClient?: BiDiClient;
+  #sessionCreationUncertain = false;
+  #failedSessionEndConfirmed = false;
+  #activeMutations = 0;
   #client?: BiDiClient;
   #sessionId?: string;
   #capabilities?: Record<string, unknown>;
   #profile?: string;
-  #connecting?: Promise<SessionStatus>;
+  #epoch = 0;
+  #transitionTail: Promise<void> = Promise.resolve();
   #runtime?: ConnectionRuntimeLike;
   /**
    * uid → element plans per context, indexed on every snapshot set. Interact
@@ -265,9 +275,64 @@ export class SessionManager implements SessionManagerLike {
   constructor(options: SessionManagerOptions) {
     this.#config = options.config;
     this.#serverVersion = options.serverVersion;
+    this.#discover = options.discover ?? discoverBrowsers;
+    this.#openSocket = options.openSocket;
   }
 
-  /** The recorded plan for a uid, even after the snapshot cache was dropped. */
+  /** Capture a lease whose work is cancelled by either its caller or shutdown. */
+  captureLease(signal?: AbortSignal): SessionLease {
+    const linked = linkedAbortSignals([signal, this.#shutdownController.signal]);
+    return new EpochSessionLease(this, this.#epoch, this.#client, linked.signal, linked.dispose);
+  }
+
+  leaseClient(): BiDiClientLike | undefined {
+    return this.#client;
+  }
+
+  assertLeaseCurrent(epoch: number, client?: BiDiClientLike): void {
+    if (epoch !== this.#epoch || client !== this.#client) {
+      throw new ActionableError('STALE_SESSION', 'The browser session changed during this operation.', {
+        fix: 'Take a fresh page.snapshot and retry the action against the current session.',
+        details: { expectedEpoch: epoch, currentEpoch: this.#epoch },
+      });
+    }
+  }
+
+  isLoopbackConnection(): boolean {
+    return this.#client !== undefined && isLoopbackEndpoint(this.#client.url);
+  }
+
+  #enqueueTransition<T>(
+    operation: (signal?: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+    allowShutdown = false
+  ): Promise<T> {
+    if (this.#shuttingDown && !allowShutdown) {
+      throw new ActionableError('CONNECTION_CLOSED', 'The session manager is shutting down.');
+    }
+    throwIfAborted(signal);
+    const linked = allowShutdown
+      ? { signal, dispose: () => undefined }
+      : linkedAbortSignals([signal, this.#shutdownController.signal]);
+    const run = this.#transitionTail.then(async () => {
+      if (this.#shuttingDown && !allowShutdown) {
+        throw new ActionableError('CONNECTION_CLOSED', 'The session manager is shutting down.');
+      }
+      throwIfAborted(linked.signal);
+      return operation(linked.signal);
+    });
+    this.#transitionTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run.finally(linked.dispose);
+  }
+
+  async #connectNow(signal?: AbortSignal): Promise<SessionStatus> {
+    const existing = this.#status();
+    return existing.connected ? existing : this.#connectOnce(undefined, signal);
+  }
+
   planFor(context: string, uid: string): ElementInfo | undefined {
     return this.#plans.get(context)?.get(uid);
   }
@@ -280,59 +345,109 @@ export class SessionManager implements SessionManagerLike {
     this.#plans.set(snapshot.context, plans);
   }
 
-  async connect(): Promise<SessionStatus> {
-    const existing = this.#status();
-    if (existing.connected) {
-      return existing;
-    }
+  async connect(_signal?: AbortSignal): Promise<SessionStatus> {
+    return this.#enqueueTransition((signal) => this.#connectNow(signal), _signal);
+  }
 
-    if (this.#connecting !== undefined) {
-      return this.#connecting;
-    }
-
-    this.#connecting = this.#connectOnce();
-    try {
-      return await this.#connecting;
-    } finally {
-      this.#connecting = undefined;
+  async disconnect(_signal?: AbortSignal): Promise<void> {
+    const outcome = await this.#enqueueTransition((signal) => this.#disconnectNow(signal), _signal);
+    if (outcome === 'unknown') {
+      throw new ActionableError('CONNECTION_CLOSED', 'Could not confirm session.end.', {
+        details: { outcome: 'unknown' },
+      });
     }
   }
 
-  async disconnect(): Promise<void> {
-    // A concurrent client may still be connecting; wait for it so the session
-    // is guaranteed to be torn down rather than silently left open.
-    if (this.#connecting !== undefined) {
-      try {
-        await this.#connecting;
-      } catch {
-        // Connect failed; nothing to tear down.
-      }
-    }
-
+  async #disconnectNow(signal?: AbortSignal): Promise<'ended' | 'unknown'> {
+    throwIfAborted(signal);
     const client = this.#client;
+    if (client === undefined) {
+      return this.#sessionCreationUncertain ? 'unknown' : 'ended';
+    }
+    this.#epoch += 1;
+    const sessionId = this.#sessionId;
+    const hadOwnedSession = sessionId !== undefined;
+    let confirmedEnd = false;
+    let closeFailed = false;
+    let endError: unknown;
     try {
-      if (client !== undefined && this.#sessionId !== undefined) {
-        // Best effort: the socket may already be dead. Recovery must not
-        // depend on session.end succeeding.
+      if (this.#sessionId !== undefined) {
         try {
-          await client.request('session.end', {});
-        } catch {
-          // Session already gone — proceed with teardown below.
+          await client.request('session.end', {}, { signal, mutation: true });
+          confirmedEnd = true;
+        } catch (error) {
+          endError = error;
+          // The record is retained for operator recovery when end is uncertain.
         }
       }
     } finally {
       this.#sessionId = undefined;
       this.#capabilities = undefined;
       this.#profile = undefined;
-      this.#clearLastSession();
+      if (confirmedEnd && sessionId !== undefined) {
+        deleteRecoveryRecordIfMatch(this.#config.tempDir, {
+          endpoint: client.url,
+          sessionId,
+        });
+      }
       this.#runtime?.events.detach();
       this.#runtime = undefined;
-
-      if (client !== undefined) {
-        await client.close();
-      }
       this.#client = undefined;
+      if (client !== undefined) {
+        try {
+          await client.close({
+            timeoutMs: this.#shutdownDeadline === undefined
+              ? this.#config.shutdownTimeoutMs
+              : Math.max(1, this.#shutdownDeadline - Date.now()),
+          });
+        } catch {
+          closeFailed = true;
+        }
+      }
     }
+    if (shouldPreserveLifecycleError(endError)) {
+      this.#sessionCreationUncertain = true;
+      throw endError;
+    }
+    if (confirmedEnd && !closeFailed) {
+      this.#sessionCreationUncertain = false;
+      return 'ended';
+    }
+    this.#sessionCreationUncertain = true;
+    return confirmedEnd || (!hadOwnedSession && !closeFailed) ? 'ended' : 'unknown';
+  }
+
+  async shutdown(): Promise<{ outcome: 'ended' | 'unknown' }> {
+    if (this.#shutdownPromise !== undefined) {
+      return this.#shutdownPromise;
+    }
+    this.#shuttingDown = true;
+    if (this.#activeMutations > 0) {
+      this.#sessionCreationUncertain = true;
+    }
+    this.#shutdownController.abort();
+    this.#shutdownDeadline = Date.now() + this.#config.shutdownTimeoutMs;
+    const remaining = (): number => Math.max(1, (this.#shutdownDeadline ?? Date.now()) - Date.now());
+    this.#shutdownPromise = (async () => {
+      const cleanup = this.#enqueueTransition(() => this.#disconnectNow(), undefined, true).then(
+        (outcome) => ({
+          outcome: this.#sessionCreationUncertain || outcome === 'unknown' ? 'unknown' as const : 'ended' as const,
+        }),
+        () => ({ outcome: 'unknown' as const })
+      );
+      const result = await Promise.race([
+        cleanup,
+        abortableSleep(remaining()).then(() => ({ outcome: 'unknown' as const })),
+      ]);
+      if (result.outcome === 'unknown') {
+        const client = this.#connectingClient ?? this.#client;
+        if (client !== undefined) {
+          await client.close({ timeoutMs: remaining() }).catch(() => undefined);
+        }
+      }
+      return result;
+    })();
+    return this.#shutdownPromise;
   }
 
   async status(): Promise<SessionStatus> {
@@ -342,15 +457,43 @@ export class SessionManager implements SessionManagerLike {
   /** Send a BiDi command on the live session. */
   async request(
     method: string,
-    params: Record<string, unknown> = {}
+    params: Record<string, unknown> = {},
+    _options?: BiDiRequestOptions
   ): Promise<Record<string, unknown>> {
+    if (this.#shuttingDown) {
+      throw new ActionableError('CONNECTION_CLOSED', 'The session manager is shutting down.');
+    }
+    throwIfAborted(_options?.signal, { method, outcome: 'not-dispatched' });
     const client = this.#client;
     if (client === undefined || this.#sessionId === undefined) {
       throw new ActionableError('CONNECTION_FAILED', 'No live browser session.', {
         fix: 'Call browser.connect first.',
       });
     }
-    return client.request(method, params);
+    const linked = linkedAbortSignals([_options?.signal, this.#shutdownController.signal]);
+    const mutation = _options?.mutation ?? true;
+    if (mutation) {
+      this.#activeMutations += 1;
+    }
+    try {
+      return await client.request(method, params, {
+        ..._options,
+        signal: linked.signal,
+        closeTimeout: () => this.#shutdownDeadline === undefined
+          ? undefined
+          : Math.max(1, this.#shutdownDeadline - Date.now()),
+      });
+    } catch (error) {
+      if (mutation && error instanceof ActionableError && error.details?.outcome === 'unknown') {
+        this.#sessionCreationUncertain = true;
+      }
+      throw error;
+    } finally {
+      if (mutation) {
+        this.#activeMutations -= 1;
+      }
+      linked.dispose();
+    }
   }
 
   /**
@@ -359,7 +502,7 @@ export class SessionManager implements SessionManagerLike {
    * resolution use, so an id shown by profiles() always resolves.
    */
   async #discoverEnriched(): Promise<readonly DiscoveryCandidate[]> {
-    const candidates = await discoverBrowsers(this.#config);
+    const candidates = await this.#discover(this.#config);
     const enriched = await Promise.all(
       candidates.map((candidate) => enrichCandidate(candidate))
     );
@@ -383,7 +526,13 @@ export class SessionManager implements SessionManagerLike {
 
     return enriched.map((candidate) => ({
       ...candidate,
-      ...(connectedEndpoint === candidate.endpoint ? { live: true } : {}),
+      ...(connectedEndpoint === candidate.endpoint
+        ? {
+            live: true,
+            connectable: false,
+            reason: 'this server owns the live session; connecting to the same target reuses it',
+          }
+        : {}),
     }));
   }
 
@@ -394,43 +543,48 @@ export class SessionManager implements SessionManagerLike {
    * ordered auto-connect. Switching ends the current session first — tabs
    * stay open (the browser itself is never closed or restarted).
    */
-  async connectTo(target?: string): Promise<SessionStatus> {
-    if (target === undefined || target.trim() === '') {
-      return this.connect();
-    }
+  async connectTo(target?: string, _signal?: AbortSignal): Promise<SessionStatus> {
+    return this.#enqueueTransition(async (signal) => {
+      if (target === undefined || target.trim() === '') {
+        return this.#connectNow(signal);
+      }
 
-    const candidates = await this.#discoverEnriched();
-    if (candidates.length === 0) {
-      throw new ActionableError(
-        'DISCOVERY_FAILED',
-        'No reachable browser endpoint was found.',
-        { fix: 'Start Firefox or Zen with --remote-debugging-port, or set BIDI_WS_URL.' }
-      );
-    }
+      const candidates = await this.#discoverEnriched();
+      if (candidates.length === 0) {
+        throw new ActionableError(
+          'DISCOVERY_FAILED',
+          'No reachable browser endpoint was found.',
+          { fix: 'Start Firefox or Zen with --remote-debugging-port, or set BIDI_WS_URL.' }
+        );
+      }
 
-    const needle = target.trim();
-    const chosen = this.#resolveTarget(candidates, needle);
-    if (chosen === undefined) {
-      throw new ActionableError(
-        'INVALID_ARGUMENT',
-        `No discovery candidate matches "${needle}".`,
-        {
-          fix: `Pick one of: ${candidates
-            .map((entry) => `${entry.id} (${entry.endpoint})`)
-            .join(', ')}.`,
+      const needle = target.trim();
+      const chosen = this.#resolveTarget(candidates, needle);
+      if (chosen === undefined) {
+        throw new ActionableError(
+          'INVALID_ARGUMENT',
+          `No discovery candidate matches "${needle}".`,
+          {
+            fix: `Pick one of: ${candidates
+              .map((entry) => `${entry.id} (${entry.endpoint})`)
+              .join(', ')}.`,
+          }
+        );
+      }
+
+      if (this.#client?.url === chosen.endpoint) {
+        return this.status();
+      }
+      if (this.#client !== undefined) {
+        const outcome = await this.#disconnectNow(signal);
+        if (outcome === 'unknown') {
+          throw new ActionableError('CONNECTION_CLOSED', 'Could not confirm the previous session.end.', {
+            details: { outcome: 'unknown' },
+          });
         }
-      );
-    }
-
-    if (this.#client?.url === chosen.endpoint) {
-      return this.status();
-    }
-    if (this.#client !== undefined) {
-      // Explicit switch: end the owned session (tabs stay open), then attach
-      // to the requested candidate through the same busy/recovery flow.
-      await this.disconnect();
-    }
-    return this.#connectOnce([chosen]);
+      }
+      return this.#connectOnce([chosen], signal);
+    }, _signal);
   }
 
   /** Resolve a connect target string against the discovery list. */
@@ -468,7 +622,7 @@ export class SessionManager implements SessionManagerLike {
    */
   async verifyElement(snapshot: PageSnapshot, uid: string): Promise<void> {
     await verifyElementRef(
-      (method, params) => this.request(method, params),
+      (method, params, options) => this.request(method, params, options),
       resolveElement(snapshot, uid),
       snapshot.context,
       uid
@@ -481,10 +635,19 @@ export class SessionManager implements SessionManagerLike {
    * the plan is only a resolution hint, verification is the safety.
    */
   async verifyElementPlan(element: ElementInfo, context: string, uid: string): Promise<void> {
-    await verifyElementRef((method, params) => this.request(method, params), element, context, uid);
+    await verifyElementRef((method, params, options) => this.request(method, params, options), element, context, uid);
   }
 
-  async #connectOnce(only?: readonly DiscoveryCandidate[]): Promise<SessionStatus> {
+  async #connectOnce(
+    only?: readonly DiscoveryCandidate[],
+    signal?: AbortSignal
+  ): Promise<SessionStatus> {
+    if (this.#sessionCreationUncertain) {
+      throw new ActionableError('CONNECTION_CLOSED', 'A previous session outcome is uncertain.', {
+        details: { outcome: 'unknown' },
+      });
+    }
+    throwIfAborted(signal);
     const candidates = only ?? (await this.#autoConnectCandidates());
     if (candidates.length === 0) {
       throw new ActionableError(
@@ -499,27 +662,21 @@ export class SessionManager implements SessionManagerLike {
       );
     }
 
-    let lastError: unknown;
-
-    // SESSION_BUSY means a previous process left a session behind. If we know
-    // its id we can reattach via its dedicated path and end it, then retry.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt === 1) {
-        const recovered = await this.#attemptRecovery();
-        if (!recovered) {
-          break;
-        }
-      }
-
-      const result = await this.#tryCandidates(candidates);
-      if (result.ok) {
-        return result.status;
-      }
-      lastError = result.error;
-      if (!(result.busy && attempt === 0)) {
-        break;
-      }
+    const result = await this.#tryCandidates(candidates, signal);
+    if (result.ok) {
+      return result.status;
     }
+    if (result.error instanceof ActionableError && result.error.details?.outcome === 'unknown') {
+      throw result.error;
+    }
+    if (result.busy && result.error instanceof ActionableError && result.error.code === 'SESSION_BUSY') {
+      throw new ActionableError('SESSION_BUSY', result.error.message, {
+        fix: 'End the owning client. If it is gone, use the exact per-session record with the operator recovery CLI.',
+        cause: result.error,
+        details: result.error.details,
+      });
+    }
+    const lastError = result.error;
 
     throw new ActionableError(
       'DISCOVERY_FAILED',
@@ -538,11 +695,13 @@ export class SessionManager implements SessionManagerLike {
   }
 
   async #tryCandidates(
-    candidates: readonly DiscoveryCandidate[]
+    candidates: readonly DiscoveryCandidate[],
+    signal?: AbortSignal
   ): Promise<
     { ok: true; status: SessionStatus } | { ok: false; busy: boolean; error: unknown }
   > {
     let lastError: unknown;
+    let busyError: unknown;
     let sawBusy = false;
 
     for (const candidate of candidates) {
@@ -551,24 +710,31 @@ export class SessionManager implements SessionManagerLike {
         timeoutMs: this.#config.timeoutMs,
         // Chromium serves CDP only: host the mapper in-process so the rest of
         // the stack still speaks BiDi.
-        ...(candidate.browserFamily === 'chromium'
-          ? {
-              openSocket: () =>
-                openChromiumMapperSocket({
-                  cdpUrl: candidate.endpoint,
-                  timeoutMs: this.#config.timeoutMs,
-                }),
-            }
-          : {}),
+        ...(this.#openSocket !== undefined
+          ? { openSocket: this.#openSocket }
+          : candidate.browserFamily === 'chromium'
+            ? {
+                openSocket: (mapperSignal?: AbortSignal) =>
+                  openChromiumMapperSocket({
+                    cdpUrl: candidate.endpoint,
+                    timeoutMs: this.#config.timeoutMs,
+                    signal: mapperSignal,
+                  }),
+              }
+            : {}),
       });
+      this.#connectingClient = client;
+      this.#failedSessionEndConfirmed = false;
+      let sessionNewDispatched = false;
       try {
-        await client.connect();
+        await client.connect(signal);
 
         // Confirm the endpoint before taking a session.
-        await client.request('session.status', {});
+        await client.request('session.status', {}, { signal, mutation: false });
 
+        sessionNewDispatched = true;
         // Firefox/Zen assert that `capabilities` is present.
-        const result = await client.request('session.new', { capabilities: {} });
+        const result = await client.request('session.new', { capabilities: {} }, { signal, mutation: true });
         const sessionId =
           typeof result.sessionId === 'string' ? result.sessionId : undefined;
         const rawCapabilities = (result.capabilities ?? {}) as Record<
@@ -580,46 +746,69 @@ export class SessionManager implements SessionManagerLike {
             ? normalizeChromiumCapabilities(rawCapabilities)
             : rawCapabilities;
 
-        const pipeline = new EventPipeline();
-        const contexts = new ContextManager(client);
+        if (candidate.browserFamily !== 'chromium') {
+          if (sessionId === undefined) {
+            await this.#endFailedSession(
+              client,
+              sessionId,
+              candidate.endpoint,
+              new ActionableError('SESSION_FAILED', 'Native session.new returned no session id.'),
+              false
+            );
+          }
+          const nativeSessionId = sessionId as string;
+          try {
+            // Persist before any subscription/context initialization so a failed
+            // setup cannot lose the only recovery handle for the native session.
+            persistRecoveryRecord(this.#config.tempDir, {
+              endpoint: candidate.endpoint,
+              sessionId: nativeSessionId,
+            });
+          } catch (error) {
+            await this.#endFailedSession(client, sessionId, candidate.endpoint, error, false);
+          }
+        }
+
+        const pipeline = new EventPipeline({
+          allowSensitiveOutput: this.#config.allowSensitiveOutput,
+        });
+        const contexts = new ContextManager(client, {
+          requestOptions: { signal, mutation: false },
+        });
         const snapshots = new SnapshotCache((snapshot) => this.#indexPlans(snapshot));        pipeline.registerSink((event) => {
           contexts.handleEvent(event);
           snapshots.handleEvent(event);
         });
         try {
-          await pipeline.attach(client);
+          await pipeline.attach(client, { signal, mutation: true });
           if (this.#config.enableNetwork) {
             // Network waits match traffic buffered since the subscription
             // point, so subscribing at connect (not first wait) makes the
             // common trigger-then-wait flow work. Failure here is fine — the
             // tool re-subscribes and surfaces the error when actually used.
-            await pipeline.addSubscription(NETWORK_SUBSCRIBED_EVENTS).catch(() => undefined);
+            await pipeline.addSubscription(NETWORK_SUBSCRIBED_EVENTS, { signal, mutation: true }).catch(() => undefined);
           }
           await contexts.sync();
         } catch (error) {
-          // The session exists but the session services failed: end it so it
-          // does not leak in the browser (a dead WebSocket cannot end it later).
-          await client.request('session.end', {}).catch(() => {});
-          throw error;
+          await this.#endFailedSession(client, sessionId, candidate.endpoint, error, true);
         }
 
-        // Commit the adopted session only when everything is in place.
+        // Commit a new epoch with the adopted client. Leases captured before
+        // this point cannot issue follow-up commands through it.
+        this.#epoch += 1;
+        this.#connectingClient = undefined;
         this.#client = client;
         this.#sessionId = sessionId;
         this.#capabilities = capabilities;
         this.#profile = candidate.profilePath;
         this.#runtime = { events: pipeline, contexts, snapshots };
-        if (sessionId !== undefined && candidate.browserFamily !== 'chromium') {
-          // The mapper reports a synthetic session id and holds no
-          // browser-side session, so there is nothing to recover.
-          this.#persistLastSession(sessionId, candidate.endpoint);
-        }
 
         // A dropped socket must not leave a ghost session behind: clear the
         // adopted state so status() reports honestly and the next connect()
         // can recover via the persisted session id.
         client.onClose(() => {
           if (this.#client === client) {
+            this.#epoch += 1;
             this.#client = undefined;
             this.#sessionId = undefined;
             this.#capabilities = undefined;
@@ -631,6 +820,17 @@ export class SessionManager implements SessionManagerLike {
 
         return { ok: true, status: this.#status() };
       } catch (error) {
+        if (error instanceof ActionableError &&
+          (error.code === 'CANCELLED' || error.details?.outcome === 'unknown')) {
+          if (sessionNewDispatched && !this.#failedSessionEndConfirmed && error.details?.outcome !== 'not-dispatched') {
+            this.#sessionCreationUncertain = true;
+          }
+          if (this.#connectingClient === client) {
+            this.#connectingClient = undefined;
+          }
+          await client.close({ timeoutMs: this.#config.shutdownTimeoutMs }).catch(() => undefined);
+          throw error;
+        }
         // Firefox allows one BiDi session per process - never leave a socket
         // behind for a candidate we are not keeping, and roll back any
         // partially adopted state so status() cannot report a ghost session.
@@ -641,11 +841,16 @@ export class SessionManager implements SessionManagerLike {
           this.#profile = undefined;
           this.#runtime = undefined;
         }
-        await client.close().catch(() => {});
+        if (this.#connectingClient === client) {
+          this.#connectingClient = undefined;
+        }
+        await client.close({ timeoutMs: this.#config.shutdownTimeoutMs }).catch(() => {});
         if (error instanceof ActionableError && error.code === 'SESSION_BUSY') {
-          // The busy error is the meaningful one; a later candidate's
-          // handshake failure must not mask it.
-          lastError = error;
+          // Preserve the first busy error even when later candidates are dead
+          // or fail their handshakes.
+          if (!sawBusy) {
+            busyError = error;
+          }
           sawBusy = true;
         } else {
           lastError = error;
@@ -653,85 +858,44 @@ export class SessionManager implements SessionManagerLike {
       }
     }
 
-    return { ok: false, busy: sawBusy, error: lastError };
+    return { ok: false, busy: sawBusy, error: sawBusy ? busyError : lastError };
   }
 
-  /** Remember the live session so a later process can end it if we die. */
-  #persistLastSession(sessionId: string, endpoint: string): void {
+  async #endFailedSession(
+    client: BiDiClient,
+    sessionId: string | undefined,
+    endpoint: string,
+    cause: unknown,
+    recoveryRecordPersisted: boolean
+  ): Promise<never> {
+    let confirmedEnd = false;
     try {
-      const file = join(this.#config.tempDir, LAST_SESSION_FILE);
-      mkdirSync(this.#config.tempDir, { recursive: true });
-      const record: PersistedSession = { sessionId, endpoint };
-      writeFileSync(file, JSON.stringify(record), 'utf8');
-    } catch {
-      // Persistence is best-effort; recovery simply stays unavailable.
-    }
-  }
-
-  #clearLastSession(): void {
-    try {
-      rmSync(join(this.#config.tempDir, LAST_SESSION_FILE), { force: true });
-    } catch {
-      // Best-effort.
-    }
-  }
-
-  #readLastSession(): PersistedSession | undefined {
-    try {
-      const file = join(this.#config.tempDir, LAST_SESSION_FILE);
-      if (!existsSync(file)) {
-        return undefined;
-      }
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedSession>;
-      if (typeof parsed.sessionId !== 'string' || typeof parsed.endpoint !== 'string') {
-        return undefined;
-      }
-      return { sessionId: parsed.sessionId, endpoint: parsed.endpoint };
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * End a session left behind by a dead process: reattach through its
-   * dedicated WebSocket path (`/session/<id>`) and send `session.end`.
-   * Firefox registers that path only for sessions that expose `webSocketUrl`;
-   * when it does not exist the orphan can only be freed by a browser restart.
-   */
-  async #attemptRecovery(): Promise<boolean> {
-    const persisted = this.#readLastSession();
-    if (persisted === undefined) {
-      return false;
-    }
-
-    let origin: URL;
-    try {
-      origin = new URL(persisted.endpoint);
-    } catch {
-      return false;
-    }
-    const recoveryUrl = `${origin.protocol}//${origin.host}/session/${persisted.sessionId}`;
-
-    // The persisted file is user-writable data: apply the same loopback /
-    // BIDI_ALLOW_REMOTE gate discovery uses before dialing it.
-    if (!endpointAllowed(this.#config, recoveryUrl)) {
-      return false;
-    }
-
-    const client = new BiDiClient({
-      url: recoveryUrl,
-      timeoutMs: Math.min(this.#config.timeoutMs, 5000),
-    });
-    try {
-      await client.connect();
       await client.request('session.end', {});
-      this.#clearLastSession();
-      return true;
+      confirmedEnd = true;
     } catch {
-      return false;
-    } finally {
-      await client.close().catch(() => {});
+      // An uncertain end must retain the exact record for operator recovery.
     }
+    if (confirmedEnd && sessionId !== undefined) {
+      deleteRecoveryRecordIfMatch(this.#config.tempDir, { endpoint, sessionId });
+      this.#failedSessionEndConfirmed = true;
+      this.#sessionCreationUncertain = false;
+    }
+    if (!confirmedEnd) {
+      throw new ActionableError(
+        'SESSION_FAILED',
+        'Session setup failed and session.end was not confirmed.',
+        {
+          cause,
+          details: {
+            outcome: 'unknown',
+            endpoint,
+            sessionId,
+            recoveryRecordPersisted,
+          },
+        }
+      );
+    }
+    throw cause;
   }
 
   #status(): SessionStatus {

@@ -9,10 +9,9 @@ Edge, Brave, and Safari through the same WebDriver BiDi surface?
 
 - **Firefox** is the only browser where we can attach directly to the user's
   running browser over a native `/session` WebSocket with no driver process.
-- **Chrome, Edge, and Brave** expose BiDi through **ChromeDriver/EdgeDriver**.
-  The driver hosts the BiDi WebSocket and translates to CDP through
-  `chromium-bidi`. It works, but it is a different architecture and requires a
-  version-matched driver.
+- **Chrome, Edge, and Brave** expose CDP. This server hosts `chromium-bidi`
+  in its own Node process and translates BiDi↔CDP directly. No ChromeDriver,
+  EdgeDriver, external driver process, or version-matched driver binary is used.
 - **Safari** has partial WebKit BiDi work, but it is experimental and requires
   Safari Technology Preview; it is not a production target in 2026.
 
@@ -25,31 +24,33 @@ without a backend layer and driver management.
 | Browser | Engine | BiDi path | Attach to running browser | Driver required | 2026 status |
 |---|---|---|---|---|---|
 | **Firefox 158** | Gecko | Native Remote Agent, `ws://host:port/session` | ✅ start with `--remote-debugging-port` | ❌ | Broad; best target |
-| **Chrome** | Chromium | ChromeDriver BiDi server (`webSocketUrl: true`) | ⚠️ via ChromeDriver `debuggerAddress` | ✅ ChromeDriver | Broad, production-used; BiDi mapper over CDP |
-| **Edge** | Chromium | EdgeDriver BiDi | ⚠️ via `debuggerAddress` | ✅ msedgedriver | Expected parity with Chrome; verify per version |
-| **Brave** | Chromium | ChromeDriver BiDi with Brave binary/debug address | ⚠️ experimental | ✅ ChromeDriver | Works in practice; version/branding caveats |
-| **Opera/Vivaldi** | Chromium | ChromeDriver BiDi | ⚠️ experimental | ✅ ChromeDriver | Untested; same caveats as Brave |
+| **Chrome** | Chromium | In-process `chromium-bidi` mapper over CDP | ✅ direct CDP endpoint | ❌ | Adopted; optional mapper dependency |
+| **Edge** | Chromium | In-process `chromium-bidi` mapper over CDP | ✅ direct CDP endpoint | ❌ | Expected parity with Chrome; verify per version |
+| **Brave** | Chromium | In-process `chromium-bidi` mapper over CDP | ✅ direct CDP endpoint | ❌ | Verified historically; 0.2.1 live Chromium not rerun |
+| **Opera/Vivaldi** | Chromium | In-process `chromium-bidi` mapper over CDP | ✅ direct CDP endpoint | ❌ | Untested; same capability caveats |
 | **Safari** | WebKit | safaridriver BiDi (experimental) | ❌ / limited | ✅ safaridriver | Partial; Technology Preview; not production |
 | **Firefox forks** (LibreWolf, Waterfox, Zen) | Gecko | Native Remote Agent | ✅ likely | ❌ | Untested; profile/branding differences |
 
 ### 2.1 Chrome/Chromium details
 
-ChromeDriver implements both WebDriver Classic and BiDi. The BiDi
-implementation is `chromium-bidi`, a JavaScript mapper that runs in a Chrome tab
-and translates BiDi to CDP. It is not a browser-native `/session` endpoint.
+`chromium-bidi` translates BiDi to CDP. This server hosts its mapper directly
+in the MCP Node process, connects to the browser’s CDP WebSocket, and keeps the
+tool layer on BiDi. Chromium has no browser-native `/session` endpoint and no
+external driver process is launched.
 
 Consequences:
 
-- You need a ChromeDriver that matches the browser major version.
-- `webSocketUrl: true` in capabilities returns a driver-hosted BiDi URL.
-- `debuggerAddress` can attach ChromeDriver to an already-running Chrome that
-  was started with `--remote-debugging-port`.
+- Start Chromium with `--remote-debugging-port`; discovery reads
+  `DevToolsActivePort` or the explicit CDP endpoint.
+- The optional `chromium-bidi` dependency is pinned exactly because the mapper’s
+  deep import is a build artifact. Startup abandonment and late-resource cleanup
+  are bounded and covered hermetically.
 - Chrome extensions are managed through capabilities/options, not
   `webExtension.install`.
 - Chrome has no `moz:*` modules. Debugger/profiler remain CDP features, not part
   of the Chrome BiDi surface.
-- Brave adds Shields and its own update cadence; ChromeDriver compatibility is
-  not guaranteed. Treat as best-effort.
+- Brave adds Shields and its own update cadence; treat each browser/version as a
+  separate acceptance target.
 
 ### 2.2 Safari details
 
@@ -63,10 +64,10 @@ Credentials, not full BiDi. Do not ship Safari support as a promise.
 
 Legend: ✅ first-class, ⚠️ partial/experimental, ❌ absent, ❓ unverified.
 
-| Capability | Firefox 158 | Chromium via ChromeDriver | WebKit/Safari |
+| Capability | Firefox 158 | Chromium via in-process mapper | WebKit/Safari |
 |---|---|---|---|
-| Direct attach to running browser | ✅ native | ⚠️ `debuggerAddress` + driver | ❌ |
-| No driver process | ✅ | ❌ | ❌ |
+| Direct attach to running browser | ✅ native | ✅ CDP endpoint | ❌ |
+| No driver process | ✅ | ✅ | ❌ |
 | Tabs/windows/tree | ✅ | ✅ | ✅ partial |
 | Navigate/reload/history | ✅ | ✅ | ✅ partial |
 | Screenshot | ✅ | ✅ | ✅ |
@@ -138,8 +139,8 @@ interface BrowserBackend {
 ```
 
 - `FirefoxBackend` (v1): direct Remote Agent, native BiDi, `moz:*`.
-- `ChromiumBackend` (future): ChromeDriver/EdgeDriver, driver lifecycle,
-  Chromium capabilities.
+- `ChromiumBackend` (adopted): in-process `chromium-bidi` mapper, direct CDP,
+  source-derived capabilities, no driver lifecycle.
 - `WebKitBackend` (deferred): safaridriver, experimental.
 
 Tools call the backend interface plus a capability registry. Do not scatter
@@ -150,14 +151,14 @@ capabilities, not assumptions.
 
 The user asked for launch control and incognito. Split it:
 
-| Feature | Firefox today | Chromium future |
+| Feature | Firefox today | Chromium today |
 |---|---|---|
-| Attach to running browser | ✅ flag + profile | ✅ ChromeDriver `debuggerAddress` |
-| Launch a browser | ❌ v1 (attach-only) | Future; ChromeDriver can launch |
-| Private/incognito window | ⚠️ user context is isolated, not the same as a private window | ✅ `--incognito` or BiDi user context |
-| Isolated container | ✅ `browser.createUserContext` | ✅ BiDi user context / incognito context |
-| Profile selection | ✅ profile dir/discovery | Future; `--user-data-dir` |
-| Close browser | ⚠️ gated `browser.close` | Future; driver quit |
+| Attach to running browser | ✅ flag + profile | ✅ direct CDP + in-process mapper |
+| Launch a browser | ❌ attach-only | ❌ attach-only |
+| Private/incognito window | ⚠️ user context is isolated, not the same as a private window | ⚠️ not exposed by this server |
+| Isolated container | ✅ `browser.createUserContext` | ⚠️ protocol separation deferred |
+| Profile selection | ✅ profile dir/discovery | ✅ `--user-data-dir` discovery |
+| Close browser | ❌ not exposed | ❌ not exposed |
 
 "Incognito" is not one thing across browsers. Firefox containers, Firefox
 private windows, and Chromium incognito contexts have different semantics. The
@@ -166,10 +167,9 @@ pretend they are identical.
 
 ## 7. Verdict
 
-- **v1:** Firefox direct BiDi only. This is the differentiator and the only
-  no-driver path.
-- **v2:** add Chromium backend (Chrome/Edge/Brave) via ChromeDriver, optional
-  driver management, capability-gated tools.
+- **Firefox:** direct native BiDi remains the differentiator.
+- **Chromium:** adopted through the in-process mapper with no external driver;
+  deeper protocol/vendor capability separation remains deferred.
 - **Safari:** defer until WebKit ships stable BiDi and safaridriver supports it.
 - **Do not** market "universal BiDi" until the backend matrix and tests exist.
 

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>waitFor live acceptance</title>
+  <style>
+    #hidden { display: none; }
+    #collapsed { visibility: collapse; }
+    #zero { width: 0; height: 0; }
+  </style>
+</head>
+<body>
+  <div id="ready">Ready now</div>
+  <div id="hidden">Hidden</div>
+  <div id="collapsed">Collapsed</div>
+  <div id="zero">Zero box</div>
+  <div id="detached">Detach me</div>
+  <input id="password" type="password" value="old-secret">
+  <script>
+    document.getElementById('detached').remove();
+    setTimeout(() => {
+      const slow = document.createElement('div');
+      slow.id = 'slow';
+      slow.textContent = 'Slow ready';
+      document.body.appendChild(slow);
+    }, 300);
+  </script>
+</body>
+</html>

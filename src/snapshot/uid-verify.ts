@@ -6,7 +6,8 @@ import { resolveElement, resolvePlan } from './element-resolver.js';
 /** Same request shape the snapshot builders use. */
 type BiDiRequest = (
   method: string,
-  params?: Record<string, unknown>
+  params?: Record<string, unknown>,
+  options?: { mutation?: boolean }
 ) => Promise<Record<string, unknown>>;
 
 export interface VerifyProbe {
@@ -195,7 +196,7 @@ export async function verifyElementRef(
       functionDeclaration: verifyFunctionSource(plan),
       target: { context },
       awaitPromise: false,
-    });
+    }, { mutation: false });
   } catch (error) {
     if (error instanceof ActionableError) {
       throw error;

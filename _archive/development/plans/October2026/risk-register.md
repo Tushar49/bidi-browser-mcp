@@ -1,6 +1,6 @@
 # Risk Register — BiDi Browser MCP
 
-**Status:** proposed (2026-10-21). Reviewed at each release boundary.
+**Status:** proposed (2026-10-21); reviewed for 0.2.1 (2026-12-18).
 
 Scale: likelihood/impact Low/Medium/High/Critical.
 
@@ -38,6 +38,9 @@ Scale: likelihood/impact Low/Medium/High/Critical.
 | R30 | User context IDs mistaken for containers | Medium | Low | UI shows opaque IDs | Document opaque IDs; list tabs/counts; no name claims |
 | R31 | Remote Agent applies automation prefs to the real profile | Medium | Medium | User enables `--remote-debugging-port` and observes changed behavior | Document `remote.prefs.recommended` (true by default, default-branch, not persisted); recommend a dedicated profile for heavy automation; never edit `prefs.js` |
 | R32 | Process discovery is platform-dependent and can expose command-line details | Medium | Low | Process scan on Windows/macOS/Linux | Read-only scan; expose only parsed endpoint/profile; unit-test command-line parsing; never kill or relaunch a browser |
+| R33 | Sensitive values leak through tool output or buffers | High | High | Password readback, profile paths, network headers/query/body, upload paths | Project/redact before buffering and output; length/state-only interact results; independent sensitive gate with hard budgets; both-channel sentinel tests |
+| R34 | Dead owner leaves an uncertain session or mutation | Medium | Critical | Crash/cancel/timeout after dispatch | Exact per-session records; operator-only recovery CLI; `outcome:unknown`; no replay/rollback; no candidate continuation after uncertain end |
+| R35 | Upload reads an arbitrary local file | Medium | Critical | Agent supplies outside path or escaping link | Independent upload approval plus trusted roots and loopback; realpath regular-file containment before any BiDi command; no path/content echoes |
 
 ## Top five
 
