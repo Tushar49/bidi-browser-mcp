@@ -40,12 +40,22 @@ jobs:
       - name: Test
         run: pnpm run test
 
-      - name: Disposable-Zen manager tests (dev branch only)
-        if: github.ref_name == 'dev' || startsWith(github.ref_name, 'dev/') || github.base_ref == 'dev'
-        run: node --test _archive/development/zen_test/zen_test.test.mjs
-
       - name: Verify release metadata
         run: pnpm run verify:release
 
       - name: Verify published tarball is dist-only
         run: pnpm run verify:package
+
+  zen-manager-tests:
+    if: github.ref_name == 'dev' || startsWith(github.ref_name, 'dev/') || github.base_ref == 'dev'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Hermetic disposable-Zen manager tests
+        run: node --test _archive/development/zen_test/zen_test.test.mjs
