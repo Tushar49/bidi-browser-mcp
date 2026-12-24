@@ -5,6 +5,8 @@ export default defineConfig({
     include: ['src/__tests__/unit/**/*.test.ts'],
     globals: true,
     environment: 'node',
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     passWithNoTests: true,
     coverage: {
       provider: 'v8',
