@@ -1,8 +1,10 @@
-import type { JsonSchema } from '../types.js';
+import type { EventRecord, JsonSchema } from '../types.js';
 import { COMMON_PARAMS, defineTool, requireAction } from './base-tool.js';
 import { ActionableError } from '../utils/errors.js';
 import { NETWORK_SUBSCRIBED_EVENTS } from '../connection/event-pipeline.js';
 import { ok } from '../utils/result.js';
+import { abortableSleep, throwIfAborted } from '../utils/abort.js';
+import { sanitizeNetworkUrl } from '../connection/network-projection.js';
 
 const ACTIONS = ['wait'] as const;
 
@@ -25,7 +27,7 @@ const INPUT_SCHEMA: JsonSchema = {
     },
     urlPattern: {
       type: 'string',
-      description: 'Substring match on the request URL (case-insensitive).',
+      description: 'Case-insensitive substring match on projected origin+path. Raw query/userinfo matching requires BIDI_ALLOW_SENSITIVE_OUTPUT=1.',
     },
     timeout: {
       type: 'number',
@@ -66,40 +68,37 @@ const POLL_INTERVAL_MS = 100;
 interface NetworkSummary {
   readonly event: 'request' | 'response' | 'error';
   readonly method: string | null;
+  /** Always projected for public output. */
   readonly url: string | null;
   readonly status: number | null;
+  /** Projected by default; bounded raw URL only under the sensitive gate. */
+  readonly matchUrl: string | null;
 }
 
-/**
- * Extract metadata (never bodies) from a network event record.
- * Kinds:
- *  - network.beforeRequestSent   → request
- *  - network.responseStarted /
- *    network.responseCompleted   → response (status)
- *  - network.fetchError          → error
- */
-function summarize(params: Record<string, unknown>): NetworkSummary | null {
-  const request = asObject(params.request);
-  const method = typeof request?.method === 'string' ? request.method : null;
-  const url =
-    typeof request?.url === 'string'
-      ? request.url
-      : typeof params.url === 'string'
-        ? params.url
-        : null;
-  const response = asObject(params.response);
-  const status = typeof response?.status === 'number' ? response.status : null;
-  const errorText = typeof params.errorText === 'string' ? params.errorText : null;
-  if (status !== null) {
-    return { event: 'response', method, url: typeof response?.url === 'string' ? response.url : url, status };
+/** Classify from the event method; raw error text is never required or exposed. */
+function summarize(record: EventRecord, allowSensitiveOutput: boolean): NetworkSummary | null {
+  const event =
+    record.method === 'network.beforeRequestSent'
+      ? 'request'
+      : record.method === 'network.responseStarted' || record.method === 'network.responseCompleted'
+        ? 'response'
+        : record.method === 'network.fetchError'
+          ? 'error'
+          : null;
+  if (event === null) {
+    return null;
   }
-  if (errorText !== null) {
-    return { event: 'error', method, url, status: null };
-  }
-  if (request !== undefined) {
-    return { event: 'request', method, url, status: null };
-  }
-  return null;
+  const request = asObject(record.params.request);
+  const response = asObject(record.params.response);
+  const rawUrl = response?.url ?? request?.url ?? record.params.url;
+  const url = sanitizeNetworkUrl(rawUrl);
+  return {
+    event,
+    method: typeof request?.method === 'string' ? request.method : null,
+    url,
+    status: typeof response?.status === 'number' ? response.status : null,
+    matchUrl: allowSensitiveOutput && typeof rawUrl === 'string' ? rawUrl : url,
+  };
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -112,7 +111,7 @@ export const networkTool = defineTool({
   name: 'network',
   title: 'Network',
   description:
-    'Read-only network waits: wait for a request or response matching method/URL filters. Metadata only — no bodies, no interception. Requires BIDI_ENABLE_NETWORK.',
+    'Read-only network waits with projected metadata only: origin+path URL, method, status, and event kind. No bodies, headers, cookies, raw errors, or interception. Requires BIDI_ENABLE_NETWORK. Raw URL matching separately requires BIDI_ALLOW_SENSITIVE_OUTPUT; wait output stays projected.',
   toolset: 'network',
   actions: ACTIONS,
   inputSchema: INPUT_SCHEMA,
@@ -120,7 +119,7 @@ export const networkTool = defineTool({
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
   },
   handler: async (args, ctx) => {
@@ -158,22 +157,27 @@ export const networkTool = defineTool({
     // One additive subscription (decisions §5). First-ever call subscribes;
     // waits match everything buffered since that point, so the common
     // "trigger, then wait" flow still finds the completed exchange.
-    await runtime.events.addSubscription(NETWORK_SUBSCRIBED_EVENTS);
+    await runtime.events.addSubscription(NETWORK_SUBSCRIBED_EVENTS, {
+      signal: ctx.signal,
+      mutation: true,
+    });
 
     const started = Date.now();
     for (;;) {
+      throwIfAborted(ctx.signal, { method: 'network.wait' });
       const records = runtime.events.events({ methods: [...NETWORK_SUBSCRIBED_EVENTS] });
       for (const record of records) {
-        const summary = summarize(record.params);
+        const summary = summarize(record, ctx.config.allowSensitiveOutput);
         if (summary === null) continue;
         if (summary.event !== until && !(until === 'response' && summary.event === 'error')) continue;
         if (methodFilter !== undefined && (summary.method ?? '').toLowerCase() !== methodFilter) continue;
-        if (urlFilter !== undefined && !(summary.url ?? '').toLowerCase().includes(urlFilter)) continue;
+        if (urlFilter !== undefined && !(summary.matchUrl ?? '').toLowerCase().includes(urlFilter)) continue;
         if (context !== undefined && record.params.context !== context) continue;
 
+        const { matchUrl: _matchUrl, ...publicSummary } = summary;
         return ok('wait', {
           waitedMs: Date.now() - started,
-          ...summary,
+          ...publicSummary,
           source: record.method,
         });
       }
@@ -184,7 +188,7 @@ export const networkTool = defineTool({
           details: { until, waitedMs: Date.now() - started, buffered: records.length },
         });
       }
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      await abortableSleep(POLL_INTERVAL_MS, ctx.signal);
     }
   },
 });

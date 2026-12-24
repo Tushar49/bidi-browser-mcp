@@ -75,6 +75,21 @@ describe('MockBiDiServer', () => {
     });
   });
 
+  it('reports not ready while its session slot is occupied', async () => {
+    server = new MockBiDiServer();
+    const url = await server.start();
+    socket = await open(url);
+
+    socket.send(JSON.stringify({ id: 2, method: 'session.new', params: {} }));
+    await nextMessage(socket);
+    socket.send(JSON.stringify({ id: 3, method: 'session.status', params: {} }));
+    await expect(nextMessage(socket)).resolves.toMatchObject({
+      type: 'success',
+      id: 3,
+      result: { ready: false },
+    });
+  });
+
   it('returns a BiDi error for unknown methods', async () => {
     server = new MockBiDiServer();
     const url = await server.start();

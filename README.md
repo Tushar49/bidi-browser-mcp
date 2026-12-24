@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.7-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.2.1-blue" alt="Version">
   <img src="https://img.shields.io/badge/status-connect-orange" alt="Status">
   <img src="https://img.shields.io/badge/node-%3E%3D20-brightgreen" alt="Node">
   <img src="https://img.shields.io/badge/license-MIT-yellow" alt="License">
@@ -17,12 +17,14 @@
 
 ## Status
 
-v0.1.9 — first public npm release. The stdio MCP server exposes `ping`,
-`browser`, `tabs`, `page` (snapshot/content), `console`, `observe`, `context`
-(containers), `spaces` (Zen), and `cleanup`. Socket drops clear session state
-honestly and the next connect recovers. Chromium browsers are supported without
-chromedriver: the `chromium-bidi` mapper runs inside this server and translates
-BiDi to CDP, with Firefox-only tools gated by a clear `UNSUPPORTED` error.
+v0.2.1 — safety/lifecycle release. The stdio MCP server exposes `ping`,
+`browser`, `tabs`, `page`, `interact`, `console`, `observe`, `context`
+(containers), `spaces` (Zen), `cleanup`, `script`, and opt-in `network`.
+Socket drops clear session state honestly; reconnect is explicit and no
+mutation is replayed. Exact per-session records support a standalone operator
+recovery CLI. Chromium browsers are supported without chromedriver: the
+`chromium-bidi` mapper runs inside this server and translates BiDi to CDP,
+with Firefox-only tools gated by a clear `UNSUPPORTED` error.
 
 v1 attaches to a Firefox you start; it does not launch, profile-manage, or close
 the browser. Launch/private/incognito control is future work.
@@ -45,9 +47,9 @@ WebSocket. Your logins, cookies, extensions, and containers stay intact.
 
 ## Tool surface
 
-Nine tools in `core`, plus `network` (visible with `BIDI_TOOLSET=network` or
-`devtools`): `ping` · `browser` · `tabs` · `page` · `interact` · `console` ·
-`observe` · `context` · `spaces` · `cleanup` · `script` · `network`.
+Eleven tools in `core`, plus `network` (visible with `BIDI_TOOLSET=network`
+or `devtools`): `ping` · `browser` · `tabs` · `page` · `interact` · `console`
+· `observe` · `context` · `spaces` · `cleanup` · `script` · `network`.
 
 - `page` — snapshot (uid element map), readable text, and `navigate`
   (`wait: none | domContentLoaded | load`; failures map to
@@ -56,17 +58,28 @@ Nine tools in `core`, plus `network` (visible with `BIDI_TOOLSET=network` or
   `select` `scroll` `upload`. Every action re-verifies the uid against the
   live page first (`ELEMENT_NOT_FOUND` / `STALE_UID` when the page moved on);
   clicks hit-test and refuse covered targets with `NOT_INTERACTABLE` (iframe
-  and shadow crossings get boundary-specific fix text); input state is always
-  released, and the snapshot cache is dropped after every dispatched action.
-  Read-write: `readOnlyHint: false`, `destructiveHint: true`.
-- `script` — `waitFor` (safe condition polling, 250 ms interval, 120 s cap)
-  and `evaluate` (credential-unsafe; **gated by `BIDI_ALLOW_SCRIPT_EVAL=1`** —
-  the tool stays visible and the refusal names the flag).
-- `network` — read-only waits for request/response metadata
-  (`until: request|response`, `method`, `urlPattern` filter; no bodies, no
-  interception). Requires **`BIDI_ENABLE_NETWORK=1`**; the first subscription
-  starts at session connect, so trigger-then-wait flows still match.
-  `readOnlyHint: true`.
+  and shadow crossings get boundary-specific fix text); input release is
+  best-effort after ordinary dispatch outcomes and is not replayed after stale,
+  cancelled, or uncertain work. The snapshot cache is dropped after dispatch.
+  `type` returns only `valueLength`; `clear` returns only `cleared`, never field
+  contents. `upload` returns `fileCount` and requires
+  **`BIDI_ALLOW_UPLOAD=1`**, nonempty **`BIDI_UPLOAD_ROOTS`**, and a loopback
+  session; every candidate must realpath to a regular file inside a trusted root.
+  Read-write: `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`.
+- `script` — `waitFor` polls constrained selector/text/URL/presence/visibility
+  conditions without a gate (250 ms interval, 120 s cap). Arbitrary `waitFor`
+  expressions and `evaluate` are credential-unsafe and gated by
+  **`BIDI_ALLOW_SCRIPT_EVAL=1`**; the refusal names the flag.
+- `network` — read-only waits for projected request/response metadata
+  (`until: request|response`, `method`, `urlPattern`). URLs contain only origin
+  plus pathname; credentials, query, fragment, headers, cookies, bodies, and raw
+  errors are omitted. `urlPattern` matches that projected URL, so stripped
+  secrets cannot be probed. Requires **`BIDI_ENABLE_NETWORK=1`**.
+  **`BIDI_ALLOW_SENSITIVE_OUTPUT=1`** independently permits bounded raw event
+  params through `observe.events` and raw-URL matching; `network.wait` output
+  remains projected. Limits: 16,384 chars/string and 65,536 serialized
+  chars/event with truncation metadata. `readOnlyHint: true`,
+  `idempotentHint: false`.
 
 Later — state and environment:
 
@@ -166,11 +179,11 @@ candidate carries:
 | --- | --- |
 | `id` | Stable handle for `browser.connect` — `f-<port>` (Firefox/BiDi), `c-<port>` (Chromium/CDP), `x-<port>` (unidentified port) |
 | `endpoint` | The WebSocket the server would attach to |
-| `family` / `port` | `firefox` or `chromium`, plus the endpoint's port |
+| `browserFamily` / `port` | Source-derived `firefox` or `chromium`, plus the endpoint's port; unidentified implementations omit family |
 | `reachable` | TCP: something is listening on the port |
-| `connectable` | Protocol verdict — a BiDi endpoint answered `session.status`; a Chromium DevTools endpoint is recorded and its port answers |
-| `reason` | Why the endpoint is **not** connectable (no listener, not BiDi, stale record) |
-| `live` | This candidate is the currently attached session |
+| `connectable` | A **new** session can be established. A live Firefox endpoint normally remains `false` |
+| `reason` | Why the endpoint is not connectable, including owned/reusable live state |
+| `live` | This server owns the current session; connecting to the same target reuses it without another `session.new` |
 
 Probing stays read-only and side-effect-free: the BiDi check is a real
 `session.status` handshake, which never creates a session, so listing cannot
@@ -234,7 +247,7 @@ pnpm detect
 
 ## Install
 
-v0.1.9 is the first public release. Install globally with npm or pnpm:
+Install v0.2.1 globally with npm or pnpm:
 
 ```bash
 npm install -g bidi-browser-mcp
@@ -329,10 +342,35 @@ package is published, replace the dev entry with
 - **No Firefox endpoint found** — start the browser with
   `--remote-debugging-port=9222` (Firefox/Zen) or set `BIDI_WS_URL`.
 
+## Session recovery and cancellation
+
+Native Firefox `session.new` ids are persisted atomically under
+`BIDI_TEMP_DIR/recovery/<sha256(endpoint)>/<session-id>.json` immediately after
+creation and deleted only after acknowledged exact-session end. Recovery is an
+operator-only CLI, never an MCP tool or an automatic `SessionManager` action:
+
+```bash
+node dist/bin.js recover --endpoint <ws-endpoint> --session-id <id> --approve
+```
+
+Validation exits `2`; operational or uncertain failure exits `1`; acknowledged
+end plus exact-record deletion exits `0`; SIGINT/SIGTERM use `130`/`143`. The
+command validates the exact record and allowed endpoint before dialing and does
+not start an MCP stdio listener. On Zen’s BiDi-only orphan path, `/session/<id>`
+is unavailable, so recovery returns `UNSUPPORTED`, preserves the record, and
+requires an operator-controlled disposable-browser restart. There is no
+Marionette fallback.
+
+MCP cancellation uses the request’s cancellation signal. Mutation outcomes are
+conservative: if dispatch may have occurred but no result was confirmed,
+`details.outcome` is `unknown`; there is no silent replay or rollback. An
+unknown creation/end outcome blocks later candidate iteration, switching, and
+new connections until ownership is resolved. Shutdown and disconnect are
+bounded and report uncertainty instead of claiming clean completion.
+
 ## Configuration
 
-`BIDI_OUTPUT_MODE=file` is not implemented yet and is rejected at startup; the
-allow flags are reserved for later waves.
+`BIDI_OUTPUT_MODE=file` is not implemented yet and is rejected at startup.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -344,19 +382,27 @@ allow flags are reserved for later waves.
 | `BIDI_LOCAL_APP_DATA_ROOT` | `%LOCALAPPDATA%` | Local app-data root used to find Chromium user-data dirs |
 | `BIDI_CHROMIUM_DATA_DIR` | auto | Extra Chromium user-data dirs (one or more, `;`-separated) for `DevToolsActivePort` discovery |
 | `BIDI_TIMEOUT` | `30000` | Command timeout (ms) |
+| `BIDI_SHUTDOWN_TIMEOUT` | `5000` | Bounded close/shutdown timeout (ms) |
 | `BIDI_TOOLSET` | `core` | `core`, `network`, or `devtools` |
 | `BIDI_OUTPUT_MODE` | `full` | `full` (no inline cut; snapshots capped at 1 MiB) or `inline` (fit `BIDI_MAX_INLINE_LEN`); `file` is rejected |
 | `BIDI_MAX_INLINE_LEN` | `60000` | Max inline response chars |
-| `BIDI_TEMP_DIR` | `.temp` | Temp file directory — parsed and validated, but no temp files are written yet (reserved for later waves) |
+| `BIDI_TEMP_DIR` | `.temp` | Exact per-session recovery-record root |
 | `BIDI_ALLOW_EXTENSION_INSTALL` | `false` | Gate extension install |
 | `BIDI_ALLOW_BROWSER_CLOSE` | `false` | Gate `browser.close` |
-| `BIDI_ENABLE_NETWORK` | `false` | Opt-in for `network.wait` (read-only request/response metadata) |
-| `BIDI_ALLOW_SCRIPT_EVAL` | `false` | Opt-in for `script.evaluate` (reads credentials; `script.waitFor` needs no flag) |
+| `BIDI_ALLOW_REMOTE` | `false` | Permit non-loopback endpoints; does not relax upload policy |
+| `BIDI_ENABLE_NETWORK` | `false` | Subscribe to network events and enable `network.wait` |
+| `BIDI_ALLOW_SENSITIVE_OUTPUT` | `false` | Independently retain bounded raw network params and permit raw-URL matching |
+| `BIDI_ALLOW_SCRIPT_EVAL` | `false` | Opt in to arbitrary script evaluation/expression waits; constrained waits need no flag |
+| `BIDI_ALLOW_UPLOAD` | `false` | Operator approval for uploads; also requires trusted roots and loopback |
+| `BIDI_UPLOAD_ROOTS` | empty | Trusted upload directories (`;`, `,`, or newline separated); realpath containment required |
 
 ## Safety limits
 
-- Snapshots never read live field values. Passwords, tokens, and typed text
-  stay out of the snapshot, the agent context, and client logs.
+- Snapshots never read live field values. `interact.type` returns only effective
+  length and `interact.clear` only empty state; field contents stay out of MCP
+  text and structured output. Connect/status/profile paths redact home prefixes.
+- Network events are projected before sinks and buffers. Sensitive raw params
+  require a separate gate and retain hard per-string/per-event budgets.
 - `tabs.new` opens `http:`, `https:`, and `about:blank` only. `file:`, `data:`,
   `javascript:`, and `blob:` are rejected — they would turn the browser into a
   local-file or script reader.
@@ -364,6 +410,9 @@ allow flags are reserved for later waves.
   tabs, cookies, and storage.
 - Non-loopback endpoints need `BIDI_ALLOW_REMOTE=1` — the gate covers every
   discovered candidate, including profile files.
+- Uploads require independent operator approval, trusted roots, and a loopback
+  session. Missing, outside-root, non-regular, and escaping-link targets fail
+  before any browser command; paths and file contents are never echoed.
 
 ## Architecture
 
@@ -373,17 +422,17 @@ src/
 ├── index.ts        # public API: createServer(), VERSION
 ├── config.ts       # env-based config (only env reader)
 ├── types.ts        # shared contracts
-├── connection/     # planned: BiDi client, discovery, health, event pipeline
-├── session/        # planned: single-session manager, context manager
-├── snapshot/       # planned: JS DOM snapshots, cache, refs, token optimizer
-├── tools/          # defineTool, registry, ping, browser, tabs, page, console, observe, cleanup
-├── utils/          # errors, result envelope, argument guards
+├── connection/     # BiDi client, discovery, event/network projection, Chromium mapper
+├── session/        # transition manager, leases, contexts, recovery store
+├── snapshot/       # JS DOM snapshots, cache, refs, token optimizer
+├── tools/          # defineTool registry and all tool handlers/policies
+├── utils/          # errors, result envelope, abort, redaction, argument guards
 └── __tests__/      # hermetic unit tests + MockBiDiServer
 ```
 
 Firefox allows only one BiDi session at a time, so the server reuses a single
 session instead of copying CDP's multi-session model. A second client gets
-`BIDI_SESSION_BUSY`, not a retry loop. All tools in **one server process** share
+`SESSION_BUSY`, not a retry loop. All tools in **one server process** share
 the session; separate MCP server processes need the future broker. BiDi has no
 full accessibility-tree API, so snapshots are built with `script.evaluate` plus
 DOM traversal.

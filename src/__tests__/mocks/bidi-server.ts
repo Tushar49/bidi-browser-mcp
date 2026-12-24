@@ -24,7 +24,10 @@ export class MockBiDiServer {
   #userContextCounter = 0;
 
   constructor() {
-    this.on('session.status', () => ({ ready: true, message: '' }));
+    this.on('session.status', () => ({
+      ready: !this.#activeSession,
+      message: this.#activeSession ? 'Maximum number of active sessions' : '',
+    }));
     this.on('session.new', () => {
       if (this.#activeSession) {
         throw new Error('Maximum number of active sessions');

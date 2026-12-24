@@ -88,6 +88,51 @@ describe('EventPipeline', () => {
     expect(pipeline.events({ methods: ['log.entryAdded'] })).toHaveLength(1);
   });
 
+  it('projects network events before sinks and buffers while leaving base events intact', () => {
+    const pipeline = new EventPipeline();
+    const seen: BiDiEvent[] = [];
+    pipeline.registerSink((event) => seen.push(event));
+    pipeline.record(event('network.beforeRequestSent', {
+      context: 'c1',
+      request: {
+        request: 'r1',
+        method: 'POST',
+        url: 'https://user:pass@example.test/path?token=secret#fragment',
+        headers: { Cookie: 'cookie-secret' },
+        postData: { text: 'post-secret' },
+      },
+    }));
+    pipeline.record(event('log.entryAdded', { text: 'ordinary-log', context: 'c1' }));
+
+    expect(seen[0]).toEqual(event('network.beforeRequestSent', {
+      context: 'c1',
+      request: { request: 'r1', method: 'POST', url: 'https://example.test/path' },
+    }));
+    expect(JSON.stringify([...seen, ...pipeline.events()])).not.toContain('cookie-secret');
+    expect(JSON.stringify([...seen, ...pipeline.events()])).not.toContain('token=secret');
+    expect(seen[1]?.params.text).toBe('ordinary-log');
+  });
+
+  it('retains a bounded sensitive clone only when independently enabled', () => {
+    const pipeline = new EventPipeline({ allowSensitiveOutput: true });
+    pipeline.record(event('network.beforeRequestSent', {
+      context: 'c1',
+      request: {
+        request: 'r1',
+        method: 'POST',
+        url: 'https://example.test/path?token=secret',
+        postData: { text: 'post-secret' },
+      },
+    }));
+
+    const [record] = pipeline.events({ methods: ['network.beforeRequestSent'] });
+    expect(record?.params.request).toMatchObject({
+      url: 'https://example.test/path?token=secret',
+      postData: { text: 'post-secret' },
+    });
+    expect(record?.observedChars).toBeGreaterThan(0);
+  });
+
   it('maps log.entryAdded frames to console entries with args fallback', () => {
     const pipeline = new EventPipeline();
     pipeline.record(

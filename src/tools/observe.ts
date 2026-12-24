@@ -13,7 +13,7 @@ const INPUT_SCHEMA: JsonSchema = {
       type: 'string',
       enum: [...ACTIONS],
       description:
-        'status: subscription + buffer stats; events: buffered raw events with optional filters',
+        'status: subscription + buffer stats; events: buffered events with optional filters; network events are projected metadata unless bounded sensitive output is enabled',
     },
     methods: {
       type: 'array',
@@ -60,14 +60,14 @@ export const observeTool = defineTool({
   name: 'observe',
   title: 'Observe',
   description:
-    'Inspect the live event stream: what is subscribed, buffer health, and raw buffered events.',
+    'Inspect subscriptions, buffer health, and buffered events. Network events contain only projected metadata by default. BIDI_ALLOW_SENSITIVE_OUTPUT independently permits bounded raw network params (16,384 chars/string; 65,536 serialized chars/event) with truncation metadata.',
   toolset: 'core',
   actions: ACTIONS,
   inputSchema: INPUT_SCHEMA,
   outputSchema: OUTPUT_SCHEMA,
   annotations: {
-    readOnlyHint: true,
-    destructiveHint: false,
+    readOnlyHint: false,
+    destructiveHint: true,
     idempotentHint: false,
     openWorldHint: false,
   },

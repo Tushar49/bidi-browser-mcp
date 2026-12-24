@@ -23,8 +23,7 @@ name: Promote dev to main
 #       git show :.main.gitignore > .gitignore && git add .gitignore
 #     fi
 #   fi
-#   git rm -r -f -q _archive .research .githooks .main.gitignore \
-#     .github/AGENTS.md .github/copilot-instructions.md 2>/dev/null || true
+#   node scripts/strip-dev-only.mjs
 #   git diff --name-only --diff-filter=U   # must be empty; else resolve by hand
 #   git commit -m "Merge dev → main: <version>" && git push
 #
@@ -87,18 +86,7 @@ jobs:
           fi
 
       - name: Strip dev-only material (explicit — .gitignore cannot do this)
-        run: |
-          git rm -r -f -q _archive .research .githooks .main.gitignore \
-            .github/AGENTS.md .github/copilot-instructions.md 2>/dev/null || true
-          echo "── remaining tracked dev-paths (must be empty) ──"
-          git ls-files "_archive" ".research" ".githooks" ".main.gitignore" \
-            ".github/AGENTS.md" ".github/copilot-instructions.md"
-          echo "── working-tree check ──"
-          git status --short
-          test ! -e _archive
-          test ! -e .research
-          test ! -e .githooks
-          test ! -e .main.gitignore
+        run: node scripts/strip-dev-only.mjs
 
       - name: Abort on any other conflict (resolve by hand, then re-run)
         run: |

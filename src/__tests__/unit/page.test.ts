@@ -15,9 +15,9 @@ const FIXTURE_JSON = JSON.stringify({
   ],
 });
 
-async function makeContext(server: MockBiDiServer): Promise<ServerContext> {
+async function makeContext(server: MockBiDiServer, env: Record<string, string> = {}): Promise<ServerContext> {
   const url = await server.start();
-  const config = loadConfig({ BIDI_WS_URL: url });
+  const config = loadConfig({ BIDI_WS_URL: url, ...env });
   const session = new SessionManager({ config, serverVersion: '0.1.6' });
   await session.connect();
   return { version: '0.1.6', config, startedAt: Date.now(), session };
@@ -28,7 +28,7 @@ describe('page tool (live session via mock)', () => {
   let ctx: ServerContext | undefined;
 
   afterEach(async () => {
-    await ctx?.session?.disconnect();
+    await ctx?.session?.disconnect().catch(() => undefined);
     await server?.stop();
     server = undefined;
     ctx = undefined;
@@ -153,6 +153,65 @@ describe('page tool (live session via mock)', () => {
     ).rejects.toMatchObject({
       code: 'NAVIGATION_FAILED',
       message: expect.stringContaining('https://unreachable.test/'),
+    });
+  });
+
+  it('preserves an uncertain navigation outcome after dispatched cancellation', async () => {
+    server = new MockBiDiServer();
+    server.on('browsingContext.navigate', () => new Promise<Record<string, unknown>>(() => {}));
+    ctx = await makeContext(server);
+    const controller = new AbortController();
+    ctx = { ...ctx, signal: controller.signal };
+    const navigating = pageTool.handler({
+      action: 'navigate', url: 'https://example.test/next', wait: 'load',
+    }, ctx);
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (server?.requests.some((request) => request.method === 'browsingContext.navigate')) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 5);
+    });
+    controller.abort();
+
+    await expect(navigating).rejects.toMatchObject({
+      code: 'CANCELLED',
+      details: { outcome: 'unknown', method: 'browsingContext.navigate' },
+    });
+  });
+
+  it('preserves timeout and transport-loss unknown outcomes through navigation', async () => {
+    server = new MockBiDiServer();
+    server.on('browsingContext.navigate', () => new Promise<Record<string, unknown>>(() => {}));
+    ctx = await makeContext(server, { BIDI_TIMEOUT: '25' });
+    await expect(pageTool.handler({
+      action: 'navigate', url: 'https://example.test/timeout', wait: 'load',
+    }, ctx)).rejects.toMatchObject({
+      code: 'TIMEOUT',
+      details: { outcome: 'unknown', method: 'browsingContext.navigate' },
+    });
+
+    await ctx.session?.disconnect().catch(() => undefined);
+    await server.stop();
+    server = new MockBiDiServer();
+    server.on('browsingContext.navigate', () => new Promise<Record<string, unknown>>(() => {}));
+    ctx = await makeContext(server);
+    const navigating = pageTool.handler({
+      action: 'navigate', url: 'https://example.test/dropped', wait: 'load',
+    }, ctx);
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (server?.requests.some((request) => request.method === 'browsingContext.navigate')) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 5);
+    });
+    await server.stop();
+    await expect(navigating).rejects.toMatchObject({
+      code: 'CONNECTION_CLOSED',
+      details: { outcome: 'unknown', method: 'browsingContext.navigate' },
     });
   });
 

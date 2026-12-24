@@ -2,6 +2,55 @@
 
 All notable changes to BiDi Browser MCP Server will be documented in this file.
 
+## [0.2.1] - 2026-12-18
+
+### Added
+- Constrained `script.waitFor` conditions for selectors, text, URLs, presence,
+  and visibility run without the arbitrary-expression gate. Arbitrary
+  expressions still require `BIDI_ALLOW_SCRIPT_EVAL=1` and are rejected before
+  any browser dispatch.
+- Exact per-session recovery records under `BIDI_TEMP_DIR` and a standalone
+  `node dist/bin.js recover --endpoint … --session-id … --approve` CLI with
+  bounded startup/end/close, signal exit codes, and no MCP stdio listener.
+  BiDi-only Zen orphans return `UNSUPPORTED` with the record preserved; only an
+  operator-controlled disposable-browser restart can then free the slot.
+- Managed disposable-Zen acceptance harnesses for live peer preservation,
+  dead-owner recovery, privacy, network projection, uploads, API contracts, and
+  cancellation. Every browser-observable release task has managed acceptance;
+  CI remains hermetic.
+- Independent `BIDI_ALLOW_SENSITIVE_OUTPUT` and trusted upload gates. Network
+  sensitive mode is bounded to 16,384 chars/string and 65,536 serialized
+  chars/event with truncation metadata. Uploads require `BIDI_ALLOW_UPLOAD=1`,
+  nonempty `BIDI_UPLOAD_ROOTS`, loopback, and realpath containment.
+
+### Changed
+- Session transitions are serialized and fenced by epoch/client leases,
+  including retained runtime methods and element verification. MCP cancellation
+  is propagated per call; uncertain mutations return `details.outcome:'unknown'`
+  and are never replayed or rolled back silently.
+- `interact.type` returns only `valueLength`, `clear` only `cleared`, and
+  `upload` only `fileCount`. Connect/status/profile paths redact home prefixes;
+  upload errors omit paths and file contents.
+- Network events are projected at ingestion to bounded metadata and sanitized
+  origin+pathname URLs. Default filters cannot probe stripped query, fragment,
+  credential, header, cookie, body, or raw-error values. `network.wait` remains
+  projected even when sensitive raw matching is enabled.
+- `browser.profiles` now distinguishes `connectable` (a new session is
+  available) from `live` (this server owns and can reuse the current session).
+  Source-derived family is preserved across ready/busy replies; unidentified
+  implementations retain `x-` ids and fail closed for Firefox-only mutations.
+  Actual `tools/list` annotations are conservative across mixed-action tools.
+- The release workflow runs the complete test suite. Promotion uses one
+  fail-closed helper for all six dev-only paths, including tracked, untracked,
+  ignored, conflicted, and dangling-symlink cases.
+
+### Fixed
+- Abandoned BiDi opens, in-flight close, stale messages, Chromium mapper late
+  fulfillment/rejection, CDP loss, and pre-open cancellation now settle and clean
+  up without affecting replacement sessions.
+- Confirmed failed-initialization `session.end` no longer leaves a false
+  uncertainty marker; unconfirmed end still blocks subsequent transitions.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

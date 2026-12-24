@@ -10,7 +10,19 @@ import {
   discoverBrowsers,
   extractUserDataDir,
   extractRemoteDebuggingPort,
+  isLoopbackEndpoint,
 } from '../../connection/browser-discovery.js';
+
+describe('isLoopbackEndpoint', () => {
+  it('accepts only explicit loopback hostnames', () => {
+    expect(isLoopbackEndpoint('ws://localhost:9222/session')).toBe(true);
+    expect(isLoopbackEndpoint('ws://127.0.0.1:9222/session')).toBe(true);
+    expect(isLoopbackEndpoint('ws://[::1]:9222/session')).toBe(true);
+    expect(isLoopbackEndpoint('ws://localhost.evil:9222/session')).toBe(false);
+    expect(isLoopbackEndpoint('ws://example.test:9222/session')).toBe(false);
+    expect(isLoopbackEndpoint('not a URL')).toBe(false);
+  });
+});
 
 describe('extractRemoteDebuggingPort', () => {
   it('parses supported command-line shapes', () => {

@@ -59,6 +59,8 @@ jobs:
 
       - run: pnpm run typecheck
 
+      - run: pnpm test
+
       - run: pnpm run build
 
       - name: Verify release metadata (package.json, server.json, tag)

@@ -78,6 +78,32 @@ describe('ToolRegistry', () => {
     expect(thrown.error?.code).toBe('SCRIPT_ERROR');
   });
 
+  it('rejects pre-aborted local work before invoking the handler', async () => {
+    const registry = new ToolRegistry();
+    let calls = 0;
+    registry.register(defineTool({
+      name: 'local',
+      title: 'Local',
+      description: 'local read',
+      toolset: 'core',
+      actions: ['run'],
+      inputSchema: { type: 'object' },
+      handler: async () => {
+        calls += 1;
+        return ok('run');
+      },
+    }));
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await registry.dispatch('local', { action: 'run' }, ctx, controller.signal);
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'CANCELLED', details: { outcome: 'not-dispatched', tool: 'local' } },
+    });
+    expect(calls).toBe(0);
+  });
+
   it('does not dispatch a tool hidden by the selected toolset', async () => {
     const registry = new ToolRegistry();
     registry.register(demo('network-tool', 'network'));

@@ -285,7 +285,11 @@ export function parseSnapshotResult(
 
 /** Build a fresh snapshot for one context via script.evaluate. */
 export async function buildSnapshot(
-  request: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  request: (
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { mutation?: boolean }
+  ) => Promise<Record<string, unknown>>,
   context: string
 ): Promise<Omit<PageSnapshot, 'builtAt'>> {
   let result: Record<string, unknown>;
@@ -295,7 +299,7 @@ export async function buildSnapshot(
       expression: SNAPSHOT_SCRIPT,
       target: { context },
       awaitPromise: false,
-    });
+    }, { mutation: false });
   } catch (error) {
     if (error instanceof ActionableError) {
       throw error;

@@ -13,7 +13,7 @@ const INPUT_SCHEMA: JsonSchema = {
       type: 'string',
       enum: [...ACTIONS],
       description:
-        'status: connection state; profiles: discovery candidates (id, family, port, protocol reachability, connectable verdict, reason when not); version: server + browser; connect: attach (optionally to a specific candidate); disconnect: end session',
+        'status: connection state; profiles: discovery candidates (id, family, port, reachability, whether a new session is connectable, and whether this server owns the live reusable session); version: server + browser; connect: attach or reuse the same target; disconnect: end session',
     },
     target: {
       type: 'string',
@@ -51,14 +51,14 @@ export const browserTool = defineTool({
   name: 'browser',
   title: 'Browser session',
   description:
-    'Inspect and control the single BiDi session. This never launches, closes, or mutates the user’s browser. connect accepts a target (candidate id, port, endpoint, or profile path) to pick a specific browser — profiles lists every discovered browser with its id, family, port, whether it is reachable and connectable (BiDi handshake verdict; Chromium is never WS-probed by the listing because attaching may require the user to approve a debugging prompt), and the live one.',
+    'Inspect and control the single BiDi session. This never launches, closes, or mutates the user’s browser. connect accepts a target (candidate id, port, endpoint, or profile path). In profiles, connectable means a new session can be established; live means this server owns the current session and connect can reuse it, so a live Firefox candidate normally has connectable:false. Chromium is never WS-probed by listing because attaching may require user approval.',
   toolset: 'core',
   actions: ACTIONS,
   inputSchema: INPUT_SCHEMA,
   outputSchema: OUTPUT_SCHEMA,
   annotations: {
     readOnlyHint: false,
-    destructiveHint: false,
+    destructiveHint: true,
     idempotentHint: false,
     openWorldHint: false,
   },
@@ -91,7 +91,7 @@ export const browserTool = defineTool({
         return ok(action, await session.version());
       case 'connect': {
         const target = typeof args.target === 'string' ? args.target : undefined;
-        return ok(action, await session.connectTo(target));
+        return ok(action, redactStatusProfile(await session.connectTo(target)));
       }
       case 'disconnect':
         await session.disconnect();

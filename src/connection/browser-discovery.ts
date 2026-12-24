@@ -287,10 +287,10 @@ export function chromiumEndpointFromDataDir(
  * or rogue WebDriverBiDiServer.json must not point the server at a remote host.
  */
 export function endpointAllowed(config: Config, endpoint: string): boolean {
-  return config.allowRemote || isLoopback(endpoint);
+  return config.allowRemote || isLoopbackEndpoint(endpoint);
 }
 
-function isLoopback(url: string): boolean {
+export function isLoopbackEndpoint(url: string): boolean {
   try {
     const parsed = new URL(url);
     return ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname);
@@ -490,7 +490,7 @@ export async function discoverBrowsers(config: Config): Promise<
   };
 
   if (config.wsUrl !== undefined) {
-    if (!config.allowRemote && !isLoopback(config.wsUrl)) {
+    if (!config.allowRemote && !isLoopbackEndpoint(config.wsUrl)) {
       throw new ActionableError(
         'INVALID_CONFIG',
         'Non-loopback BIDI_WS_URL requires BIDI_ALLOW_REMOTE=1.',

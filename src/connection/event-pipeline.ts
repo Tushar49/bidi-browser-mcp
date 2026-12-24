@@ -1,6 +1,7 @@
 import type {
   BiDiClientLike,
   BiDiEvent,
+  BiDiRequestOptions,
   ConsoleEntry,
   EventFilter,
   EventPipelineLike,
@@ -8,6 +9,7 @@ import type {
   RuntimeStats,
 } from '../types.js';
 import { assertPositiveInt } from '../utils/assert.js';
+import { projectNetworkEvent } from './network-projection.js';
 
 /**
  * v0.1.5 subscribes only to events its tools consume. Network, userPrompt,
@@ -36,6 +38,8 @@ const DEFAULT_BUFFER_LIMIT = 200;
 export interface EventPipelineOptions {
   /** Max buffered events per method; oldest are dropped and counted. */
   readonly bufferLimitPerMethod?: number;
+  /** Independently gates bounded raw network params; subscriptions are separate. */
+  readonly allowSensitiveOutput?: boolean;
 }
 
 type Sink = (event: BiDiEvent) => void;
@@ -47,6 +51,7 @@ type Sink = (event: BiDiEvent) => void;
  */
 export class EventPipeline implements EventPipelineLike {
   readonly #bufferLimit: number;
+  readonly #allowSensitiveOutput: boolean;
   readonly #buffers = new Map<string, EventRecord[]>();
   readonly #dropped = new Map<string, number>();
   readonly #sinks = new Set<Sink>();
@@ -56,6 +61,7 @@ export class EventPipeline implements EventPipelineLike {
 
   constructor(options: EventPipelineOptions = {}) {
     this.#bufferLimit = options.bufferLimitPerMethod ?? DEFAULT_BUFFER_LIMIT;
+    this.#allowSensitiveOutput = options.allowSensitiveOutput === true;
     // The base set is declared up front so stats are honest before attach;
     // attach sends exactly these methods to the browser.
     for (const method of SUBSCRIBED_EVENTS) {
@@ -67,13 +73,13 @@ export class EventPipeline implements EventPipelineLike {
    * Subscribe once and start routing. Must be called after the client is
    * connected; `session.subscribe` is a plain command here.
    */
-  async attach(client: BiDiClientLike): Promise<void> {
+  async attach(client: BiDiClientLike, options?: BiDiRequestOptions): Promise<void> {
     if (this.#offClient !== undefined) {
       return;
     }
 
     this.#client = client;
-    await client.request('session.subscribe', { events: [...SUBSCRIBED_EVENTS] });
+    await client.request('session.subscribe', { events: [...SUBSCRIBED_EVENTS] }, options);
     for (const method of SUBSCRIBED_EVENTS) {
       this.#subscribed.add(method);
     }
@@ -86,13 +92,13 @@ export class EventPipeline implements EventPipelineLike {
    * Add a second, additive subscription mid-session (0.2.0 network gate).
    * Idempotent per pipeline instance; methods already subscribed are skipped.
    */
-  async addSubscription(events: readonly string[]): Promise<void> {
+  async addSubscription(events: readonly string[], options?: BiDiRequestOptions): Promise<void> {
     const fresh = events.filter((method) => !this.#subscribed.has(method));
     if (fresh.length === 0) {
       return;
     }
     if (this.#client !== undefined) {
-      await this.#client.request('session.subscribe', { events: fresh });
+      await this.#client.request('session.subscribe', { events: fresh }, options);
     }
     for (const method of fresh) {
       this.#subscribed.add(method);
@@ -117,24 +123,39 @@ export class EventPipeline implements EventPipelineLike {
   }
 
   #route(event: BiDiEvent): void {
+    const projected = event.method.startsWith('network.')
+      ? projectNetworkEvent(event, this.#allowSensitiveOutput)
+      : undefined;
+    const routed = projected === undefined
+      ? event
+      : { ...event, params: projected.params };
     for (const sink of this.#sinks) {
       try {
-        sink(event);
+        sink(routed);
       } catch {
         // A failing sink must never take down the router — and with it the
         // MCP process.
       }
     }
-    this.#buffer(event);
+    this.#buffer(routed, projected);
   }
 
-  #buffer(event: BiDiEvent): void {
+  #buffer(
+    event: BiDiEvent,
+    projected?: { truncated?: true; observedChars?: number }
+  ): void {
     const buffer = this.#buffers.get(event.method) ?? [];
     if (buffer.length >= this.#bufferLimit) {
       buffer.shift();
       this.#dropped.set(event.method, (this.#dropped.get(event.method) ?? 0) + 1);
     }
-    buffer.push({ method: event.method, params: event.params, receivedAt: Date.now() });
+    buffer.push({
+      method: event.method,
+      params: event.params,
+      receivedAt: Date.now(),
+      ...(projected?.truncated === true ? { truncated: true } : {}),
+      ...(projected?.observedChars === undefined ? {} : { observedChars: projected.observedChars }),
+    });
     this.#buffers.set(event.method, buffer);
   }
 

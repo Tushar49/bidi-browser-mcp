@@ -79,7 +79,7 @@ export const spacesTool = defineTool({
 
     const { spaces: spaceList, warnings } = readSpaces(profilePath);
     const containers = readContainers(profilePath);
-    const ids = ((await session.request('browser.getUserContexts', {})) as {
+    const ids = ((await session.request('browser.getUserContexts', {}, { mutation: false })) as {
       userContexts?: { userContext?: unknown }[];
     }).userContexts
       ?.map((entry) => entry.userContext)

@@ -1,9 +1,11 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BiDiClient,
   translateBiDiError,
 } from '../../connection/bidi-client.js';
 import { MockBiDiServer } from '../mocks/bidi-server.js';
+import type { BiDiSocket } from '../../connection/chromium-mapper.js';
 
 describe('BiDiClient malformed-frame handling', () => {
   let server: MockBiDiServer | undefined;
@@ -258,5 +260,247 @@ describe('BiDiClient failure details (plan decisions §1)', () => {
       release?.();
       await client.close();
     }
+  });
+});
+
+describe('BiDiClient cancellation and bounded close', () => {
+  let server: MockBiDiServer | undefined;
+  let client: BiDiClient | undefined;
+
+  afterEach(async () => {
+    await client?.close();
+    await server?.stop();
+    client = undefined;
+    server = undefined;
+  });
+
+  function facade(send: (data: string) => void = () => undefined): BiDiSocket & EventEmitter {
+    const emitter = new EventEmitter();
+    return Object.assign(emitter, {
+      readyState: 1,
+      CLOSED: 3,
+      send,
+      close: () => undefined,
+      terminate: () => undefined,
+    }) as unknown as BiDiSocket & EventEmitter;
+  }
+
+  it('rejects pre-dispatch cancellation without sending or unknown mutation outcome', async () => {
+    server = new MockBiDiServer();
+    const url = await server.start();
+    client = new BiDiClient({ url, timeoutMs: 100 });
+    await client.connect();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      client.request('input.performActions', {}, { signal: controller.signal, mutation: true })
+    ).rejects.toMatchObject({
+      code: 'CANCELLED',
+      details: { outcome: 'not-dispatched', method: 'input.performActions' },
+    });
+    expect(server.requests.some((request) => request.method === 'input.performActions')).toBe(false);
+  });
+
+  it('rejects a dispatched mutation with unknown outcome and closes after abort', async () => {
+    server = new MockBiDiServer();
+    const url = await server.start();
+    server.on('input.performActions', () => new Promise<Record<string, unknown>>(() => {}));
+    client = new BiDiClient({ url, timeoutMs: 1_000 });
+    await client.connect();
+    const controller = new AbortController();
+    const pending = client.request('input.performActions', {}, {
+      signal: controller.signal,
+      mutation: true,
+    });
+    await vi.waitFor(() => {
+      expect(server?.requests.some((request) => request.method === 'input.performActions')).toBe(true);
+    });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      code: 'CANCELLED',
+      details: { outcome: 'unknown', method: 'input.performActions' },
+    });
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('reports unknown mutation outcome on timeout and closes the transport', async () => {
+    server = new MockBiDiServer();
+    const url = await server.start();
+    server.on('input.performActions', () => new Promise<Record<string, unknown>>(() => {}));
+    client = new BiDiClient({ url, timeoutMs: 25 });
+    await client.connect();
+
+    await expect(
+      client.request('input.performActions', {}, { mutation: true })
+    ).rejects.toMatchObject({
+      code: 'TIMEOUT',
+      details: { outcome: 'unknown', method: 'input.performActions' },
+    });
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('keeps a read-only request connected after cancellation without a mutation outcome', async () => {
+    server = new MockBiDiServer();
+    const url = await server.start();
+    server.on('session.status', () => new Promise<Record<string, unknown>>(() => {}));
+    client = new BiDiClient({ url, timeoutMs: 1_000 });
+    await client.connect();
+    const controller = new AbortController();
+    const pending = client.request('session.status', {}, {
+      signal: controller.signal,
+      mutation: false,
+    });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      code: 'CANCELLED',
+      details: { method: 'session.status' },
+    });
+    expect(client.state).toBe('connected');
+  });
+
+  it('cleans pending state and reports unknown outcome on synchronous send failure', async () => {
+    const socket = facade(() => {
+      throw new Error('send failed');
+    });
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 100,
+      openSocket: async () => {
+        setTimeout(() => socket.emit('open'), 0);
+        return socket;
+      },
+    });
+    await client.connect();
+
+    await expect(
+      client.request('input.performActions', {}, { mutation: true })
+    ).rejects.toMatchObject({ details: { outcome: 'unknown' } });
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('closes the transport on a read-only synchronous send failure without unknown outcome', async () => {
+    const socket = facade(() => {
+      throw new Error('read-only send failed');
+    });
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 100,
+      openSocket: async () => {
+        setTimeout(() => socket.emit('open'), 0);
+        return socket;
+      },
+    });
+    await client.connect();
+
+    await expect(
+      client.request('session.status', {}, { mutation: false })
+    ).rejects.toMatchObject({
+      code: 'CONNECTION_FAILED',
+      details: { method: 'session.status' },
+    });
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('terminates a socket that never emits close within the close deadline', async () => {
+    const socket = facade();
+    const terminate = vi.fn();
+    Object.assign(socket, { terminate });
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 100,
+      openSocket: async () => {
+        setTimeout(() => socket.emit('open'), 0);
+        return socket;
+      },
+    });
+    await client.connect();
+
+    const started = Date.now();
+    await client.close({ timeoutMs: 25 });
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(terminate).toHaveBeenCalledOnce();
+  });
+
+  it('rejects close-before-open promptly without waiting for the full timeout', async () => {
+    const socket = facade();
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 5_000,
+      openSocket: async () => {
+        setTimeout(() => socket.emit('close'), 5);
+        return socket;
+      },
+    });
+
+    await expect(client.connect()).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('ignores a late opener rejection and stale messages after a replacement connects', async () => {
+    let rejectA: ((error: Error) => void) | undefined;
+    const socketA = facade();
+    const socketB = facade();
+    let attempt = 0;
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 50,
+      openSocket: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Promise<BiDiSocket>((_resolve, reject) => {
+            rejectA = reject;
+          });
+        }
+        setTimeout(() => socketB.emit('open'), 0);
+        return Promise.resolve(socketB);
+      },
+    });
+    const first = client.connect();
+    await expect(first).rejects.toMatchObject({ code: 'CONNECTION_FAILED' });
+    await client.connect();
+
+    let events = 0;
+    client.onEvent(() => { events += 1; });
+    const pending = client.request('session.status', {}, { mutation: false });
+    let settled = false;
+    void pending.finally(() => { settled = true; });
+    rejectA?.(new Error('late A rejection'));
+    socketA.emit('message', JSON.stringify({ type: 'success', id: 999, result: { ready: true } }));
+    socketA.emit('message', JSON.stringify({ type: 'event', method: 'log.entryAdded', params: { text: 'stale' } }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(settled).toBe(false);
+    expect(events).toBe(0);
+    expect(client.state).toBe('connected');
+    socketB.emit('message', JSON.stringify({ type: 'success', id: 1, result: { ready: true } }));
+    await expect(pending).resolves.toMatchObject({ ready: true });
+  });
+
+  it('rejects an in-flight connect when close is called before open', async () => {
+    const socket = facade();
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 5_000,
+      openSocket: async () => socket,
+    });
+    const connecting = client.connect();
+    await client.close();
+    await expect(connecting).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+  });
+
+  it('does not open a socket when connect is pre-aborted', async () => {
+    const openSocket = vi.fn();
+    const controller = new AbortController();
+    controller.abort();
+    client = new BiDiClient({
+      url: 'ws://127.0.0.1:1/session',
+      timeoutMs: 100,
+      openSocket,
+    });
+
+    await expect(client.connect(controller.signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(openSocket).not.toHaveBeenCalled();
   });
 });

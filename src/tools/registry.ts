@@ -1,6 +1,7 @@
 import type { ServerContext, ToolDefinition, ToolResult, Toolset } from '../types.js';
 import { ActionableError } from '../utils/errors.js';
 import { fail } from '../utils/result.js';
+import { throwIfAborted } from '../utils/abort.js';
 
 /**
  * Per-server tool registry. No global singleton: a registry belongs to one
@@ -33,7 +34,8 @@ export class ToolRegistry {
   async dispatch(
     name: string,
     args: Record<string, unknown>,
-    ctx: ServerContext
+    ctx: ServerContext,
+    signal?: AbortSignal
   ): Promise<ToolResult> {
     const tool = this.get(name);
     if (tool === undefined || !isVisible(tool.toolset, ctx.config.toolset)) {
@@ -45,10 +47,19 @@ export class ToolRegistry {
       );
     }
 
+    const lease = ctx.session?.captureLease(signal);
     try {
-      return await tool.handler(args, ctx);
+      throwIfAborted(signal, { tool: name, outcome: 'not-dispatched' });
+      const scopedCtx: ServerContext = {
+        ...ctx,
+        ...(signal === undefined ? {} : { signal }),
+        session: lease,
+      };
+      return await tool.handler(args, scopedCtx);
     } catch (error) {
       return fail(name, error);
+    } finally {
+      lease?.dispose?.();
     }
   }
 }

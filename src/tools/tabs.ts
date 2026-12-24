@@ -65,7 +65,7 @@ export const tabsTool = defineTool({
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
-    openWorldHint: false,
+    openWorldHint: true,
   },
   handler: async (args, ctx) => {
     const action = requireAction(args, 'tabs', ACTIONS);

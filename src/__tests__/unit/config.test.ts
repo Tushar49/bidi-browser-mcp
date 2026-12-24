@@ -26,6 +26,10 @@ describe('loadConfig', () => {
     expect(basename(config.tempDir)).toBe('.temp');
     expect(config.allowExtensionInstall).toBe(false);
     expect(config.allowBrowserClose).toBe(false);
+    expect(config.enableNetwork).toBe(false);
+    expect(config.allowSensitiveOutput).toBe(false);
+    expect(config.allowUpload).toBe(false);
+    expect(config.uploadRoots).toEqual([]);
     expect(config.wsUrl).toBeUndefined();
   });
 
@@ -41,6 +45,10 @@ describe('loadConfig', () => {
       BIDI_WS_URL: 'ws://127.0.0.1:9333/session',
       BIDI_ALLOW_EXTENSION_INSTALL: 'yes',
       BIDI_ALLOW_BROWSER_CLOSE: '1',
+      BIDI_ENABLE_NETWORK: '1',
+      BIDI_ALLOW_SENSITIVE_OUTPUT: 'yes',
+      BIDI_ALLOW_UPLOAD: '1',
+      BIDI_UPLOAD_ROOTS: 'C:/trusted-one;D:/trusted-two,E:/trusted-three\nF:/trusted-four',
     });
     expect(config.host).toBe('localhost');
     expect(config.port).toBe(9333);
@@ -52,6 +60,15 @@ describe('loadConfig', () => {
     expect(config.wsUrl).toBe('ws://127.0.0.1:9333/session');
     expect(config.allowExtensionInstall).toBe(true);
     expect(config.allowBrowserClose).toBe(true);
+    expect(config.enableNetwork).toBe(true);
+    expect(config.allowSensitiveOutput).toBe(true);
+    expect(config.allowUpload).toBe(true);
+    expect(config.uploadRoots).toEqual([
+      'C:/trusted-one',
+      'D:/trusted-two',
+      'E:/trusted-three',
+      'F:/trusted-four',
+    ]);
   });
 
   it('rejects the unimplemented file output mode at startup', () => {
@@ -68,6 +85,7 @@ describe('loadConfig', () => {
     expectCode(() => loadConfig({ BIDI_TOOLSET: 'all' }), 'INVALID_CONFIG');
     expectCode(() => loadConfig({ BIDI_OUTPUT_MODE: 'json' }), 'INVALID_CONFIG');
     expectCode(() => loadConfig({ BIDI_ALLOW_BROWSER_CLOSE: 'maybe' }), 'INVALID_CONFIG');
+    expectCode(() => loadConfig({ BIDI_ALLOW_UPLOAD: 'perhaps' }), 'INVALID_CONFIG');
     expectCode(() => loadConfig({ BIDI_WS_URL: 'http://127.0.0.1:9222' }), 'INVALID_CONFIG');
     expectCode(() => loadConfig({ BIDI_WS_URL: 'not a url' }), 'INVALID_CONFIG');
   });

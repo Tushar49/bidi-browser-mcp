@@ -92,11 +92,12 @@ export function createServer(options: CreateServerOptions = {}): {
     })),
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const result = await registry.dispatch(
       request.params.name,
       request.params.arguments ?? {},
-      ctx
+      ctx,
+      extra.signal
     );
     return toToolResult(result, config.maxInlineLen, config.outputMode);
   });

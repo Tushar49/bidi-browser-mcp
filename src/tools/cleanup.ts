@@ -51,7 +51,7 @@ export const cleanupTool = defineTool({
   outputSchema: OUTPUT_SCHEMA,
   annotations: {
     readOnlyHint: false,
-    destructiveHint: false,
+    destructiveHint: true,
     idempotentHint: true,
     openWorldHint: false,
   },

@@ -37,7 +37,11 @@ Brave, or Edge requires a translation layer.
    flushed after `open`, so startup context events are not lost.
 
 `BiDiClient` gains one optional constructor option (`openSocket`) and a
-generation guard so an abandoned attempt cannot be revived.
+generation/socket-identity guard so an abandoned attempt cannot be revived or
+deliver stale messages to a replacement. Mapper startup uses sticky abandonment
+across module loading, CDP open, browser-session creation, and mapper startup.
+Timeouts, cancellation, CDP loss, and late fulfillment reject and clean up in
+an idempotent path; a late `BidiServer` is closed without being adopted.
 
 The mapper's `session.new` result is normalized once, in `SessionManager`,
 because it is CDP-shaped: `browserName` is a product string
@@ -83,9 +87,9 @@ are empty strings.
   403, and a fake candidate would burn the handshake retries (or fail
   discovery on a Chromium-only machine). Ports found through
   `DevToolsActivePort` scans and process inspection are excluded from the
-  probe list alike. The exclusion does not check liveness, so a stale profile's
-  recorded port is skipped even if a browser listens there (Firefox normally
-  arrives through `WebDriverBiDiServer.json` first).
+  probe list only when CDP is live. A stale record whose port is dead or now
+  serves Firefox no longer shadows the real Firefox candidate; a Firefox
+  `httpd.js` fingerprint also marks the Chromium record stale.
 - The connect timeout is **per candidate attempt** (`BIDI_TIMEOUT` each), not
   one global window; with several stale candidates the total wait grows.
 - At most 500 mapper messages are buffered before `open`; overflow drops the
@@ -97,8 +101,12 @@ are empty strings.
 ## Test strategy
 
 - Hermetic unit tests cover `DevToolsActivePort` parsing, Chromium candidate
-  discovery, and `BiDiClient`'s custom-opener path (including the late-open
-  guard and socket-drop handling).
-- Live verification (no chromedriver): Brave 153 — discovery, `session.new`,
-  `browsingContext.getTree` (11 tabs), `script.evaluate` in a live tab, clean
-  disconnect. Firefox/Zen regression re-run on every change to `BiDiClient`.
+  discovery, and `BiDiClient`'s custom-opener path (including late-open guards
+  and socket-drop handling). The 0.2.1 matrix adds pre-open close/cancellation,
+  stale responses/events, mapper startup deadlines, late browser-session and
+  mapper fulfillment/rejection, CDP loss, and independent cleanup failures.
+- Historical live verification (no chromedriver): Brave 153 — discovery,
+  `session.new`, `browsingContext.getTree` (11 tabs), `script.evaluate` in a
+  live tab, clean disconnect. Live Chromium was **not rerun** for 0.2.1 because
+  no approved disposable instance was available; this is not claimed as a live
+  mapper pass. Managed-Zen client/lifecycle acceptance was rerun.

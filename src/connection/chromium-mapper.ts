@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { WebSocket } from 'ws';
 import { ActionableError } from '../utils/errors.js';
+import { throwIfAborted } from '../utils/abort.js';
 
 /**
  * Chromium support without chromedriver: host the `chromium-bidi` mapper in
@@ -40,7 +41,7 @@ interface MapperBidiServer {
  * specifier is resolved at runtime, hence the cast rather than a typed
  * module declaration.
  */
-interface MapperModules {
+export interface MapperModules {
   readonly BidiServer: {
     createAndStart(
       bidiTransport: MapperTransport,
@@ -311,6 +312,17 @@ export interface ChromiumMapperOptions {
   /** CDP browser WebSocket URL, e.g. from Chromium's DevToolsActivePort. */
   readonly cdpUrl: string;
   readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  /** Test seam for startup failure injection; production uses ws directly. */
+  readonly webSocketFactory?: (url: string) => WebSocket;
+  /** Test seam for module-load cancellation; production uses the pinned mapper. */
+  readonly mapperModuleLoader?: () => Promise<MapperModules>;
+}
+
+export interface MapperStartupOptions {
+  readonly cdpUrl: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -320,121 +332,258 @@ export interface ChromiumMapperOptions {
 export async function openChromiumMapperSocket(
   options: ChromiumMapperOptions
 ): Promise<BiDiSocket> {
-  const modules = await loadMapperModules();
-
-  const cdpSocket = new WebSocket(options.cdpUrl);
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+  let cdpSocket: WebSocket | undefined;
+  let abandoned = false;
+  let cleaned = false;
+  let rejectOpen: ((error: ActionableError) => void) | undefined;
+  const cleanup = (): void => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    if (cdpSocket !== undefined) {
+      try {
         cdpSocket.removeAllListeners();
-        // Same hazard as the raw BiDi path: ws emits the handshake-abort
-        // 'error' asynchronously; keep a listener attached.
+      } catch {
+        // Listener cleanup cannot prevent socket termination.
+      }
+      try {
         cdpSocket.on('error', () => {});
-        try {
-          cdpSocket.terminate();
-        } catch {
-          // Ignore terminate errors.
-        }
-        reject(
-          new ActionableError(
-            'CONNECTION_FAILED',
-            `Timed out connecting to the Chromium CDP endpoint at ${options.cdpUrl}.`,
-            {
-              fix: 'Approve the debugging permission dialog in the browser window, then retry.',
-            }
-          )
-        );
-      }, options.timeoutMs);
-
-      cdpSocket.once('error', (error: Error) => {
-        clearTimeout(timer);
-        reject(
-          new ActionableError(
-            'CONNECTION_FAILED',
-            `Chromium CDP endpoint refused the connection: ${error.message}`,
-            { fix: 'Verify the browser runs with --remote-debugging-port.' }
-          )
-        );
-      });
-      cdpSocket.once('open', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-  } catch (error) {
-    cdpSocket.removeAllListeners();
-    // ws emits the handshake-abort 'error' asynchronously; never leave the
-    // socket without a listener or the process crashes.
-    cdpSocket.on('error', () => {});
-    throw error;
+      } catch {
+        // Listener cleanup cannot prevent socket termination.
+      }
+      try {
+        cdpSocket.terminate();
+      } catch {
+        // Cleanup remains best effort.
+      }
+    }
+  };
+  const onAbort = (): void => {
+    abandoned = true;
+    cleanup();
+    rejectOpen?.(new ActionableError('CANCELLED', 'Chromium mapper startup was cancelled.'));
+  };
+  if (options.signal?.aborted === true) {
+    onAbort();
+  } else {
+    options.signal?.addEventListener('abort', onAbort, { once: true });
   }
 
-  const cdpConnection = new modules.MapperCdpConnection({
-    setOnMessage: (handler) => {
-      cdpSocket.on('message', (data: unknown) => {
-        const raw =
-          typeof data === 'string'
-            ? data
-            : Array.isArray(data)
-              ? Buffer.concat(data as Buffer[]).toString('utf8')
-              : Buffer.from(data as Buffer).toString('utf8');
-        void handler(raw);
+  try {
+    throwIfAborted(options.signal);
+    const startupDrop = new Promise<never>((_, reject) => {
+      rejectOpen = reject;
+    });
+    const modules = await Promise.race([
+      options.mapperModuleLoader?.() ?? loadMapperModules(),
+      startupDrop,
+    ]);
+    if (abandoned) {
+      throw new ActionableError('CANCELLED', 'Chromium mapper startup was cancelled.');
+    }
+    cdpSocket = (options.webSocketFactory ?? ((url: string) => new WebSocket(url)))(options.cdpUrl);
+    const socket = cdpSocket;
+    await new Promise<void>((resolve, reject) => {
+      rejectOpen = (error) => reject(error);
+      let settled = false;
+      const finish = (error: unknown, opened = false): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (!opened) {
+          cleanup();
+          reject(error);
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        finish(new ActionableError('CONNECTION_FAILED', `Timed out connecting to the Chromium CDP endpoint at ${options.cdpUrl}.`));
+      }, options.timeoutMs);
+      socket.once('error', (error: Error) => {
+        finish(new ActionableError('CONNECTION_FAILED', `Chromium CDP endpoint refused the connection: ${error.message}`));
       });
-    },
-    sendMessage: (message) => {
-      cdpSocket.send(
-        typeof message === 'string' ? message : JSON.stringify(message)
-      );
-    },
-    close: () => {
-      try {
-        cdpSocket.close();
-      } catch {
-        // Already closing or still handshaking.
+      socket.once('close', () => {
+        finish(new ActionableError('CONNECTION_CLOSED', 'Chromium CDP socket closed before it was ready.'));
+      });
+      socket.once('open', () => {
+        finish(undefined, true);
+      });
+      if (options.signal?.aborted === true) {
+        finish(new ActionableError('CANCELLED', 'Chromium mapper startup was cancelled.'));
+      } else {
+        options.signal?.addEventListener('abort', onAbort, { once: true });
       }
-    },
+    });
+    return startMapperSession(modules, cdpSocket, options);
+  } catch (error) {
+    cleanup();
+    throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function startMapperSession(
+  modules: MapperModules,
+  cdpSocket: BiDiSocket,
+  options: MapperStartupOptions
+): Promise<MapperSocket> {
+  let abandoned = false;
+  let cleaned = false;
+  let cdpConnection: { createBrowserSession(): Promise<unknown>; close(): void } | undefined;
+  let bidiServer: { close(): void } | undefined;
+  const socket = new MapperSocket();
+  let rejectDrop: (error: ActionableError) => void = () => undefined;
+  const drop = new Promise<never>((_, reject) => {
+    rejectDrop = reject;
   });
 
-  const socket = new MapperSocket();
-  const browserClient = await cdpConnection.createBrowserSession();
-
-  const bidiServer = await modules.BidiServer.createAndStart(
-    {
-      setOnMessage: (handler) => {
-        socket.setCommandHandler(handler);
-      },
-      sendMessage: (message) => {
-        socket.pushMessage(message);
-      },
-      close: () => {
-        // Nothing extra: the mapper has no server-side socket to close.
-      },
-    },
-    cdpConnection,
-    browserClient,
-    // The mapper excludes "its own" CDP target by id. This process hosts the
-    // mapper, so there is no such target; a non-existent id is harmless.
-    'bidi-browser-mcp-node-hosted-mapper'
-  );
-
-  // A CDP-level drop must reset our BiDi session state (SessionManager's
-  // onClose recovery depends on the 'close' event).
-  cdpSocket.once('close', () => socket.notifyCdpDrop());
-  cdpSocket.once('error', () => socket.notifyCdpDrop());
-
-  socket.attach(() => {
-    bidiServer.close();
-    cdpConnection.close();
-    cdpSocket.removeAllListeners();
-    // ws emits a handshake-abort 'error' after terminate; keep a listener on
-    // the teardown path or that event would crash the process.
-    cdpSocket.on('error', () => {});
+  const cleanup = (): void => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    if (bidiServer !== undefined) {
+      try {
+        bidiServer.close();
+      } catch {
+        // Cleanup remains best effort and cannot mask startup failure.
+      }
+    }
+    if (cdpConnection !== undefined) {
+      try {
+        cdpConnection.close();
+      } catch {
+        // Cleanup remains best effort.
+      }
+    }
+    try {
+      cdpSocket.removeAllListeners();
+    } catch {
+      // Listener cleanup cannot prevent socket termination.
+    }
+    try {
+      cdpSocket.on('error', () => {});
+    } catch {
+      // Listener cleanup cannot prevent socket termination.
+    }
     try {
       cdpSocket.terminate();
     } catch {
-      // Ignore terminate errors.
+      // Cleanup remains best effort.
     }
+  };
+  const abandon = (error: unknown, stage: string): ActionableError => {
+    if (!abandoned) {
+      abandoned = true;
+      cleanup();
+    }
+    const cancelled = stage === 'cancellation' || options.signal?.aborted === true;
+    const failure = new ActionableError(
+      cancelled ? 'CANCELLED' : 'CONNECTION_FAILED',
+      cancelled ? 'Chromium mapper startup was cancelled.' : `Chromium mapper startup failed during ${stage}.`,
+      {
+        cause: error,
+        details: { cdpUrl: options.cdpUrl, stage },
+      }
+    );
+    rejectDrop(failure);
+    return failure;
+  };
+  const deadline = <T>(work: Promise<T>, stage: string): Promise<T> => {
+    const timer = setTimeout(() => {
+      void abandon(new Error('startup deadline'), stage);
+    }, options.timeoutMs);
+    return Promise.race([work, drop]).finally(() => clearTimeout(timer));
+  };
+  const onAbort = (): void => {
+    void abandon(new Error('operator cancelled'), 'cancellation');
+  };
+  if (options.signal?.aborted === true) {
+    onAbort();
+  } else {
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+  }
+  cdpSocket.once('close', () => {
+    void abandon(new Error('CDP closed'), 'cdp');
+  });
+  cdpSocket.once('error', (error: unknown) => {
+    void abandon(error, 'cdp');
   });
 
-  return socket;
+  try {
+    if (abandoned) {
+      throw new Error('abandoned before mapper startup');
+    }
+    cdpConnection = new modules.MapperCdpConnection({
+      setOnMessage: (handler) => {
+        cdpSocket.on('message', (data: unknown) => {
+          const raw =
+            typeof data === 'string'
+              ? data
+              : Array.isArray(data)
+                ? Buffer.concat(data as Buffer[]).toString('utf8')
+                : Buffer.from(data as Buffer).toString('utf8');
+          void handler(raw);
+        });
+      },
+      sendMessage: (message) => {
+        cdpSocket.send(
+          typeof message === 'string' ? message : JSON.stringify(message)
+        );
+      },
+      close: () => {
+        try {
+          cdpSocket.close();
+        } catch {
+          // Already closing or still handshaking.
+        }
+      },
+    });
+    const browserClient = await deadline(cdpConnection.createBrowserSession(), 'browser session');
+    if (abandoned) {
+      throw new Error('abandoned after browser session');
+    }
+    const startPromise = modules.BidiServer.createAndStart(
+      {
+        setOnMessage: (handler) => {
+          socket.setCommandHandler(handler);
+        },
+        sendMessage: (message) => {
+          socket.pushMessage(message);
+        },
+        close: () => {
+          // No server-side socket exists in this process.
+        },
+      },
+      cdpConnection,
+      browserClient,
+      'bidi-browser-mcp-node-hosted-mapper'
+    );
+    void startPromise.then((server) => {
+      if (abandoned) {
+        try {
+          server.close();
+        } catch {
+          // Late cleanup remains best effort.
+        }
+      }
+    }).catch(() => undefined);
+    bidiServer = await deadline(startPromise, 'mapper');
+    if (abandoned) {
+      throw new Error('abandoned after mapper startup');
+    }
+    cdpSocket.once('close', () => socket.notifyCdpDrop());
+    cdpSocket.once('error', () => socket.notifyCdpDrop());
+    socket.attach(cleanup);
+    options.signal?.removeEventListener('abort', onAbort);
+    return socket;
+  } catch (error) {
+    options.signal?.removeEventListener('abort', onAbort);
+    throw abandon(error, 'startup');
+  }
 }

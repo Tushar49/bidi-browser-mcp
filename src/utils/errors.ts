@@ -54,6 +54,15 @@ export function toActionableError(error: unknown): ActionableError {
   });
 }
 
+export function shouldPreserveLifecycleError(error: unknown): boolean {
+  return (
+    error instanceof ActionableError &&
+    (error.code === 'CANCELLED' ||
+      error.code === 'STALE_SESSION' ||
+      error.details?.outcome === 'unknown')
+  );
+}
+
 export function formatError(error: unknown): string {
   const actionable = toActionableError(error);
   return actionable.fix === undefined
